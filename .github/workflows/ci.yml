@@ -54,3 +54,7 @@ jobs:
       - run: npm test
 
       - run: npm run build
+
+      - name: Check protocol models and implementation traces
+        if: matrix.node == '22'
+        run: npm exec --yes --package=everystate@0.4.6 -c 'node models/check.mjs'
