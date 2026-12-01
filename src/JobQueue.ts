@@ -39,6 +39,10 @@ interface PendingSleep {
   resolve: () => void
 }
 
+interface ReaperLoop {
+  starting: Promise<StartReaperResult> | null
+}
+
 interface ProcessorState {
   type: string
   handler: JobHandler<unknown>
@@ -161,14 +165,10 @@ export class JobQueue {
 
   /** Consecutive reaper sweep failures (resets on the first success). */
   private reaperFailures = 0
-  /**
-   * Whether the reaper loop is live. Separate from {@link reaperTimer} because
-   * during an in-flight sweep no timer is armed — without this flag a second
-   * `startReaper()` call mid-sweep would start a parallel loop.
-   */
-  private reaperActive = false
-  /** Shared by callers while the immediate startup sweep is in flight. */
-  private reaperStarting: Promise<StartReaperResult> | null = null
+  /** Identity fences continuations from a stopped loop, even after a restart. */
+  private reaper: ReaperLoop | null = null
+  /** A stopped loop can still own a backend call until that call settles. */
+  private reaperSweep: Promise<number | null> | null = null
   /** Poll-loop sleeps currently parked; cleared by {@link shutdown}. */
   private pendingSleeps: Set<PendingSleep> = new Set()
   /** In-flight drain started by {@link installSignalHandlers}, if any. */
@@ -554,36 +554,36 @@ export class JobQueue {
         new Error('startReaper: backend does not implement recoverStuckJobs'),
       )
     }
-    if (this.reaperStarting) return this.reaperStarting
-    if (this.reaperActive) {
-      return Promise.resolve({ status: 'already-running' })
+    if (this.reaper) {
+      return this.reaper.starting ?? Promise.resolve({ status: 'already-running' })
     }
 
-    this.reaperActive = true
+    const loop: ReaperLoop = { starting: null }
+    this.reaper = loop
+    const current = () => this.reaper === loop && !this.isShuttingDown
+    const sweep = async (phase: 'startup' | 'periodic'): Promise<number | null> => {
+      if (this.reaperSweep) await this.reaperSweep
+      if (!current()) return null
+      const running = this.runReaperSweep(phase)
+      this.reaperSweep = running
+      try {
+        return await running
+      } finally {
+        this.reaperSweep = null
+      }
+    }
 
-    // Self-scheduling, not setInterval: each periodic sweep settles before the
-    // next timer is armed, so a slow backend can never overlap its own sweep.
     const tick = async (): Promise<void> => {
-      if (!this.reaperActive || this.isShuttingDown) return
-      await this.runReaperSweep('periodic')
-      if (!this.reaperActive || this.isShuttingDown) return
-      this.armReaper(tick, intervalMs)
+      await sweep('periodic')
+      if (current()) this.armReaper(tick, intervalMs)
     }
 
-    const starting = this.runReaperSweep('startup')
-      .then<StartReaperResult>((recovered) => {
-        // stopReaper()/shutdown() may have run while startup was in flight.
-        if (this.reaperActive && !this.isShuttingDown) {
-          this.armReaper(tick, intervalMs)
-        }
-        return { status: 'started', recovered }
-      })
-      .finally(() => {
-        this.reaperStarting = null
-      })
-
-    this.reaperStarting = starting
-    return starting
+    loop.starting = sweep('startup').then((recovered) => {
+      loop.starting = null
+      if (current()) this.armReaper(tick, intervalMs)
+      return { status: 'started', recovered }
+    })
+    return loop.starting
   }
 
   /** Run one recovery sweep and isolate backend failures from the reaper loop. */
@@ -630,7 +630,7 @@ export class JobQueue {
 
   /** Stop the reaper started by {@link startReaper}. Safe to call twice. */
   stopReaper(): void {
-    this.reaperActive = false
+    this.reaper = null
     if (this.reaperTimer) {
       clearTimeout(this.reaperTimer)
       this.reaperTimer = null

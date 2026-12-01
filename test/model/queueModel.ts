@@ -98,7 +98,7 @@ export function checkNoLostJobs(jobs: ModelJob[], enqueued: number): string[] {
     return [`${enqueued} jobs enqueued but ${jobs.length} exist`]
   }
   const stranded = jobs.filter(
-    (j) => !['pending', 'active', 'completed', 'failed'].includes(j.status),
+    (j) => !['pending', 'active', 'completed', 'failed', 'superseded'].includes(j.status),
   )
   return stranded.map((j) => `job ${j.id} in unknown status ${j.status}`)
 }

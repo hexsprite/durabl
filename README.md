@@ -112,10 +112,11 @@ if (result.status === 'started') {
 }
 ```
 
-`recovered` is the number of jobs recovered by the startup sweep. It is `null` if that sweep failed.
+`recovered` is the number of jobs recovered by the startup sweep. It is `null` if that sweep failed or a waiting restart was stopped before it could sweep.
 Periodic sweeps continue after a failed startup sweep. A later call returns `{ status: 'already-running' }`.
 
 Set `visibilityTimeoutMs` in the `JobQueue` constructor. The queue uses this value for managed heartbeats and reaper sweeps.
+Restarting waits for any previous sweep to finish before beginning a new startup sweep.
 The timer does not keep the process alive. `stopReaper()` and `shutdown()` stop it.
 
 `backend.recoverStuckJobs(visibilityTimeoutMs)` remains a low-level API for tests and one-off operations.

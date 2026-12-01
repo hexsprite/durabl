@@ -169,6 +169,50 @@ describe('JobQueue.startReaper (du-jt0, du-zcz.4)', () => {
     expect(vi.getTimerCount()).toBe(1)
   })
 
+  it.each(['startup', 'periodic'])('restarts after the old %s sweep settles', async (phase) => {
+    const paused = deferred<number>()
+    const recover = vi.fn().mockResolvedValue(3)
+    if (phase === 'periodic') recover.mockResolvedValueOnce(0)
+    recover.mockReturnValueOnce(paused.promise)
+    backend.recoverStuckJobs = recover
+
+    const original = queue.startReaper(10)
+    if (phase === 'periodic') {
+      await original
+      await vi.advanceTimersByTimeAsync(10)
+    }
+    const beforeRestart = recover.mock.calls.length
+    queue.stopReaper()
+    const restart = queue.startReaper(100)
+    expect(restart).not.toBe(original)
+    expect(queue.startReaper(200)).toBe(restart)
+    expect(recover).toHaveBeenCalledTimes(beforeRestart)
+
+    paused.resolve(1)
+    await expect(restart).resolves.toEqual({ status: 'started', recovered: 3 })
+    expect(recover).toHaveBeenCalledTimes(beforeRestart + 1)
+    expect(vi.getTimerCount()).toBe(1)
+    await vi.advanceTimersByTimeAsync(99)
+    expect(recover).toHaveBeenCalledTimes(beforeRestart + 1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(recover).toHaveBeenCalledTimes(beforeRestart + 2)
+  })
+
+  it('cancels a waiting restart on shutdown', async () => {
+    const paused = deferred<number>()
+    const recover = vi.fn().mockReturnValue(paused.promise)
+    backend.recoverStuckJobs = recover
+    const original = queue.startReaper()
+    queue.stopReaper()
+    const restart = queue.startReaper()
+    await queue.shutdown(0)
+    paused.resolve(2)
+    await original
+    await expect(restart).resolves.toEqual({ status: 'started', recovered: null })
+    expect(recover).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
   it('reports already-running after startup has settled', async () => {
     await expect(queue.startReaper(1000)).resolves.toEqual({
       status: 'started',
