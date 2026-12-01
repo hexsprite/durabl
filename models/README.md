@@ -3,6 +3,7 @@
 From the repository root, run the bounded safety checks and three expected counterexamples with Everystate 0.4.6.
 
 ```sh
+npm run build
 npm exec --yes --package=everystate@0.4.6 -c 'node models/check.mjs'
 ```
 
@@ -26,3 +27,11 @@ npx --yes --package=everystate@0.4.6 -- everystate -config LeaseHistorical.cfg L
 Each module checks its own reachable states. Mongo single-document atomicity and index enforcement are assumptions. The checks establish safety within these bounds; the Mongo integration tests exercise the actual driver and query filters. Deadlock checking is disabled because stopped protocols and exhausted model bounds are valid endpoints.
 
 The lease checks correspond to the [mid-sweep heartbeat regression](../test/MongoJobQueueReaperFence.test.ts) and the [same-token and stale-token completion tests](../test/OrchestratorMongo.test.ts). The other implementation checks include [receipt retries](../test/MongoJobQueueManaged.test.ts), [follower replacement during claim](../test/MongoJobQueueLatest.test.ts), [shutdown](../test/JobQueueShutdown.test.ts), [replay](../test/TestOrchestration.test.ts) and [change streams](../test/MongoJobQueueChangeStream.test.ts).
+
+## Keeping models and code in sync
+
+The Node 22 CI job builds the library and runs every model on each pull request. A sibling `<Model>.trace.mjs` adapter runs the built JavaScript, records action names and observable state from the implementation, and returns those observations to `everystate conform`. Each observation must match the next model transition. A conformance failure includes the first observation the spec cannot match.
+
+When changing a modeled protocol, exercise the changed transition through a public entry point and record its observable result in the adapter. Keep nondeterministic choices, time bounds, and unobserved state explicit. Historical configurations check that an intentionally broken protocol still produces the expected violation. An additional `.cfg` declares its module, verdict type and property name in a `\* expect:` comment.
+
+The lease adapter covers the heartbeat during recovery. Models without a trace adapter receive exhaustive bounded model checks only. A conforming trace covers the ordering it observed; Mongo integration tests and generated scenarios continue to exercise other orderings.
