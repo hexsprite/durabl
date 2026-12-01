@@ -121,6 +121,32 @@ describe('job collection indexes', () => {
       })
     })
 
+    it('keeps the old index and both jobs if legacy live scopes conflict during upgrade', async () => {
+      await collection.dropIndexes()
+      await collection.createIndex({ dedupeKey: 1, dedupeScope: 1 }, {
+        name: 'dedupe_active_idx', unique: true,
+        partialFilterExpression: { dedupeScope: 'pending', status: 'active' },
+      })
+      // Older writers can leave a default-scope job with no stored scope.
+      const first = await backend.claimOrEnqueue('sync', {}, { dedupeKey: 'legacy' })
+      await collection.updateOne({ _id: first!.id }, { $unset: { dedupeScope: '' } })
+      const legacy = await collection.findOne({ _id: first!.id })
+      await collection.insertOne({ ...legacy!, _id: 'second', dedupeScope: 'pending' })
+      await expect(backend.startup()).rejects.toMatchObject({ code: 11000 })
+      expect(await collection.countDocuments({ status: 'active' })).toBe(2)
+      expect(await collection.indexExists('dedupe_active_idx')).toBe(true)
+
+      await backend.complete('second', legacy!.claimToken)
+      await backend.startup()
+      expect(await collection.indexExists('dedupe_active_idx')).toBe(false)
+      await expect(backend.enqueue('other', {}, { dedupeKey: 'legacy', dedupeScope: 'pending' }))
+        .rejects.toThrow('pending+active')
+      expect(await backend.enqueue('other', {}, { dedupeKey: 'legacy' })).toBeNull()
+      await first!.complete()
+      expect(await backend.enqueue('other', {}, { dedupeKey: 'legacy', dedupeScope: 'pending' }))
+        .not.toBeNull()
+    })
+
     it('is idempotent across repeated startups', async () => {
       await backend.startup()
       await backend.startup()

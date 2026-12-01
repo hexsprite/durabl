@@ -127,7 +127,7 @@ describe('claim/lease invariants survive fault injection', () => {
       const active = run.jobs.filter((j) => j.status === 'active')
       const slots = active
         .filter((j) => j.dedupeKey)
-        .map((j) => `${j.dedupeKey}|${j.dedupeScope}`)
+        .map((j) => j.dedupeKey)
       expect(new Set(slots).size).toBe(slots.length)
       await run.collection.drop().catch(() => {
         /* already gone */

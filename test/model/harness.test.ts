@@ -35,8 +35,8 @@ describe('checkInvariants actually detects violations', () => {
   it('passes a healthy job set', () => {
     expect(
       checkInvariants([
-        job({ id: 'a', status: 'active', attempt: 1, dedupeKey: 'k1' }),
-        job({ id: 'b', status: 'pending', dedupeKey: 'k1' }),
+        job({ id: 'a', status: 'active', attempt: 1, dedupeKey: 'k1', dedupeScope: 'pending' }),
+        job({ id: 'b', status: 'pending', dedupeKey: 'k1', dedupeScope: 'pending' }),
       ]),
     ).toEqual([])
   })
@@ -50,9 +50,7 @@ describe('checkInvariants actually detects violations', () => {
     expect(v[0]).toContain('mutual exclusion broken')
   })
 
-  it('allows one key across two different scopes', () => {
-    // Enforced by separate partial indexes, so this is legal today. See the
-    // bead on whether it should be.
+  it('rejects one live key across two different scopes', () => {
     expect(
       checkInvariants([
         job({ id: 'a', status: 'active', attempt: 1, dedupeKey: 'k1', dedupeScope: 'pending' }),
@@ -64,7 +62,7 @@ describe('checkInvariants actually detects violations', () => {
           dedupeScope: 'pending+active',
         }),
       ]),
-    ).toEqual([])
+    ).toHaveLength(1)
   })
 
   it('catches attempt overrunning maxAttempts', () => {

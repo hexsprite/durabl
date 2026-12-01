@@ -10,6 +10,10 @@ called out under **BREAKING** below.
 
 ## [Unreleased]
 
+### Fixed
+
+- Mongo now enforces one live dedupe scope per key even when the first producers race. On upgrade, existing conflicting live jobs must finish before the new unique indexes can be built.
+
 ## [0.6.2] - 2026-11-17
 
 ### Added

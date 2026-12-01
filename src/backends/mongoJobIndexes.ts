@@ -11,7 +11,10 @@ import type { JobDoc } from '../types'
  * *after* their replacement exists, so a live deployment never runs a moment
  * without a usable index on the claim path.
  */
-const LEGACY_INDEX_NAMES = ['claim_next_idx', 'cleanup_failed_idx']
+const LEGACY_INDEX_NAMES = [
+  'claim_next_idx', 'cleanup_failed_idx',
+  'dedupe_pending_active_idx', 'dedupe_pending_idx', 'dedupe_active_idx',
+]
 
 export async function createJobIndexes(
   collection: Collection<JobDoc>,
@@ -38,53 +41,23 @@ export async function createJobIndexes(
     { name: 'claim_next_v2_idx' },
   )
   await collection.createIndex({ type: 1, status: 1 }, { name: 'stats_idx' })
-  await collection.createIndex(
-    { dedupeKey: 1, dedupeScope: 1 },
-    {
-      name: 'dedupe_pending_active_idx',
-      unique: true,
-      partialFilterExpression: {
-        dedupeKey: { $exists: true },
-        dedupeScope: 'pending+active',
-        status: { $in: ['pending', 'active'] },
+  // Each live default-scope job occupies BOTH unique slots, including
+  // legacy keyed jobs without a stored scope. A pending-scope job occupies
+  // just its current status slot, allowing one follower behind one worker.
+  for (const slot of ['pending', 'active'] as const) {
+    await collection.createIndex(
+      { dedupeKey: 1 },
+      {
+        name: `dedupe_${slot}_slot_idx`,
+        unique: true,
+        partialFilterExpression: {
+          dedupeKey: { $gt: '' },
+          status: { $in: ['pending', 'active'] },
+          $or: [{ status: slot }, { dedupeScope: { $in: ['pending+active', null] } }],
+        },
       },
-    },
-  )
-  await collection.createIndex(
-    { dedupeKey: 1, dedupeScope: 1 },
-    {
-      name: 'dedupe_pending_idx',
-      unique: true,
-      partialFilterExpression: {
-        dedupeKey: { $exists: true },
-        dedupeScope: 'pending',
-        status: 'pending',
-      },
-    },
-  )
-  /**
-   * The `'pending'` dedupe scope means "at most one pending **and** at most one
-   * active" — single-flight coalescing. `dedupe_pending_idx` above only
-   * constrains the pending half; without this second index nothing stops N
-   * concurrent `claimOrEnqueue` calls from each inserting an `active` doc under
-   * the same key, which is exactly the mutual exclusion that scope promises.
-   *
-   * Two separate partial indexes rather than one: a unique index over
-   * `status: { $in: ['pending', 'active'] }` would forbid the pending-behind-
-   * active pair that the scope exists to allow.
-   */
-  await collection.createIndex(
-    { dedupeKey: 1, dedupeScope: 1 },
-    {
-      name: 'dedupe_active_idx',
-      unique: true,
-      partialFilterExpression: {
-        dedupeKey: { $exists: true },
-        dedupeScope: 'pending',
-        status: 'active',
-      },
-    },
-  )
+    )
+  }
   await collection.createIndex(
     { status: 1, claimedAt: 1 },
     { name: 'visibility_timeout_idx' },
