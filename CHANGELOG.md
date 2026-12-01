@@ -13,6 +13,7 @@ called out under **BREAKING** below.
 ### Fixed
 
 - Restarting the reaper during a recovery sweep waits for that sweep to finish and uses only the new interval.
+- Mongo now enforces one live dedupe scope per key even when the first producers race. On upgrade, existing conflicting live jobs must finish before the new unique indexes can be built.
 
 ## [0.6.2] - 2026-11-17
 

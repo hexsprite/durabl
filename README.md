@@ -213,11 +213,16 @@ The unique partial indexes enforce this result across processes. Do not use a st
 A `dedupeKey` names one logical resource, so it may live under only **one** scope at a time.
 If the key already has a live (pending or active) job under a different scope,
 `enqueue` and `claimOrEnqueue` throw `DedupeScopeConflictError` naming both scopes.
-Without this guard the two jobs would fall under different unique indexes and get no
-mutual exclusion at all — silently, exactly where you believe you have some.
+Mongo enforces this across concurrent inserts. A default-scope job occupies both the
+active and pending slots for its key. A pending-scope job occupies only its current slot.
 Once every job under the key is terminal, the key is free for any scope again.
 Note that a key spans job types: two different types using the same key already exclude
 each other today, because the dedupe indexes ignore `type`.
+
+On upgrade, `MongoJobQueue.startup()` builds the new unique indexes before dropping
+the old ones. If existing live jobs already conflict, Mongo reports a duplicate key
+and startup fails. Let the conflicting jobs finish under the previous version, then
+retry startup. Terminal history can stay in place.
 
 ### Version-gated startup hooks
 

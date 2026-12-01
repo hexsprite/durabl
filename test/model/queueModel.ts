@@ -50,25 +50,16 @@ export type ModelOp =
 export function checkInvariants(jobs: ModelJob[]): string[] {
   const violations: string[] = []
 
-  // 1. At most one active job per (dedupeKey, dedupeScope). This is what the
-  //    `pending` scope promises as a lock replacement, enforced by
-  //    `dedupe_active_idx`.
-  //
-  //    Keyed on the PAIR, not the key alone: uniqueness is enforced by separate
-  //    partial indexes per scope, so the same dedupeKey used under two different
-  //    scopes is genuinely unguarded. Asserting on the key alone claims a
-  //    guarantee durabl does not make. (That laxity is a real footgun and is
-  //    tracked on its own bead — but it is not an invariant violation.)
-  const activeByKey = new Map<string, number>()
+  // A live key has one scope, and at most one job may occupy either slot.
+  const occupied = { active: new Set<string>(), pending: new Set<string>() }
   for (const job of jobs) {
-    if (job.status !== 'active' || !job.dedupeKey) continue
-    const slot = `${job.dedupeKey}|${job.dedupeScope ?? 'pending+active'}`
-    const n = (activeByKey.get(slot) ?? 0) + 1
-    activeByKey.set(slot, n)
-    if (n > 1) {
-      violations.push(
-        `two active jobs share ${slot} (mutual exclusion broken)`,
-      )
+    if (!job.dedupeKey || (job.status !== 'active' && job.status !== 'pending')) continue
+    const slots = job.dedupeScope === 'pending' ? [job.status] : ['pending', 'active'] as const
+    for (const slot of slots) {
+      if (occupied[slot].has(job.dedupeKey)) {
+        violations.push(`jobs share the ${slot} slot for ${job.dedupeKey} (mutual exclusion broken)`)
+      }
+      occupied[slot].add(job.dedupeKey)
     }
   }
 

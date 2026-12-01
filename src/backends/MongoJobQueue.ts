@@ -296,32 +296,27 @@ export class MongoJobQueue implements IJobQueueBackend {
     this.pendingListeners.clear() // drop any never-attached listeners
   }
 
-  /**
-   * A dedupeKey names one logical resource; using it under two scopes gets no
-   * mutual exclusion between them (the unique partial indexes key on scope, so
-   * the two docs cannot see each other), so the mix is rejected instead of
-   * silently allowed. Only LIVE jobs conflict — terminal documents keep their
-   * historical scope without blocking the key. Type is deliberately NOT part of
-   * this check: the dedupe indexes ignore type too, so one key already spans
-   * types today.
-   */
+  /** Classify a slot collision while the winning job still holds the key. */
   private async assertNoScopeConflict(
     dedupeKey: string,
     dedupeScope: DedupeScope,
   ): Promise<void> {
+    // Either holder identifies the live scope. Keep each status in its own
+    // branch so Mongo can use both partial slot indexes for this lookup.
     const live = await this.collection.findOne(
-      {
-        dedupeKey,
-        status: { $in: ['pending', 'active'] satisfies JobStatus[] },
-        dedupeScope: { $ne: dedupeScope },
-      },
+      { $or: [{ dedupeKey, status: 'pending' }, { dedupeKey, status: 'active' }] },
       { projection: { status: 1, dedupeScope: 1 } },
     )
-    if (live) {
+    if (live) this.checkLiveScope(dedupeKey, dedupeScope, live)
+  }
+
+  private checkLiveScope(
+    key: string, requested: DedupeScope, job: Pick<JobDoc, 'status' | 'dedupeScope'>,
+  ): void {
+    const existing = job.dedupeScope ?? 'pending+active'
+    if (existing !== requested) {
       throw new DedupeScopeConflictError(
-        `dedupeKey "${dedupeKey}" already has a ${live.status} job under scope ` +
-          `'${live.dedupeScope ?? 'pending+active'}'; refusing to enqueue under scope ` +
-          `'${dedupeScope}' — a dedupeKey names one logical resource`,
+        `dedupeKey "${key}" already has a ${job.status} job under scope '${existing}'; refusing scope '${requested}'`,
       )
     }
   }
@@ -333,9 +328,6 @@ export class MongoJobQueue implements IJobQueueBackend {
   ): Promise<string | null> {
     const now = this.clock.now()
     const dedupeScope: DedupeScope = options.dedupeScope ?? 'pending+active'
-    if (options.dedupeKey) {
-      await this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
-    }
     const runAt = options.delay ? new Date(now.getTime() + options.delay) : now
 
     const doc: JobDoc = {
@@ -361,8 +353,9 @@ export class MongoJobQueue implements IJobQueueBackend {
       await this.collection.insertOne(doc)
       return doc._id
     } catch (err) {
-      if (this.isDuplicateKeyError(err)) return null
-      throw err
+      if (!options.dedupeKey || dedupeKeyFromDuplicateError(err) !== options.dedupeKey) throw err
+      await this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
+      return null
     }
   }
 
@@ -374,7 +367,7 @@ export class MongoJobQueue implements IJobQueueBackend {
    * if no pending job remains. The active document is never updated.
    *
    * A duplicate active insert means another caller holds the slot. Pending
-   * scope queues one follower, capped by `dedupe_pending_idx`. Latest mode
+   * scope queues one follower, capped by the pending slot index. Latest mode
    * updates that follower's payload; legacy mode keeps its first payload.
    * Pending+active scope creates no follower.
    *
@@ -389,9 +382,6 @@ export class MongoJobQueue implements IJobQueueBackend {
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
     const dedupeScope: DedupeScope = options.dedupeScope ?? 'pending+active'
-    if (options.dedupeKey) {
-      await this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
-    }
 
     if (options.coalesce === 'latest') {
       const replaced = await this.collection.updateOne(
@@ -408,8 +398,11 @@ export class MongoJobQueue implements IJobQueueBackend {
       const pending = await this.collection.findOne({
         dedupeKey: options.dedupeKey,
         status: 'pending',
-      })
-      if (pending) return null
+      }, { projection: { status: 1, dedupeScope: 1 } })
+      if (pending) {
+        this.checkLiveScope(options.dedupeKey, dedupeScope, pending)
+        return null
+      }
     }
 
     const doc: JobDoc<T> = {
@@ -441,6 +434,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     } catch (err) {
       const duplicateKey = dedupeKeyFromDuplicateError(err)
       if (!options.dedupeKey || duplicateKey !== options.dedupeKey) throw err
+      await this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
       if (dedupeScope === 'pending') {
         if (options.coalesce === 'latest') {
           await this.upsertLatestFollower(
@@ -502,6 +496,7 @@ export class MongoJobQueue implements IJobQueueBackend {
         return
       } catch (err) {
         if (dedupeKeyFromDuplicateError(err) !== dedupeKey) throw err
+        await this.assertNoScopeConflict(dedupeKey, 'pending')
         const holder = await this.collection.findOne(
           { dedupeKey, dedupeScope: 'pending', status: 'pending' },
           { projection: { type: 1 } },

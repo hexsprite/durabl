@@ -1,13 +1,8 @@
 /**
  * Mixed-scope dedupe rejection (du-82x).
  *
- * The three unique dedupe partial indexes all key on {dedupeKey, dedupeScope},
- * so one key used under two scopes fell under different indexes and got ZERO
- * mutual exclusion between them — silently, exactly where the caller believes
- * they have some. Decision (a) from the bead: a dedupeKey names one logical
- * resource, so mixing scopes on a live key is a caller error and is rejected
- * with DedupeScopeConflictError. Once everything under the key is terminal,
- * the key is free again — history does not conflict.
+ * Both producer entry points must reject another live scope, even across
+ * job types and racing first inserts. Terminal history leaves the key free.
  */
 import type { Collection, Db } from 'mongodb'
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -77,6 +72,49 @@ describe('one dedupeKey may not be live under two scopes', () => {
           dedupeScope: 'pending+active',
         }),
       ).rejects.toBeInstanceOf(DedupeScopeConflictError)
+    })
+
+    it.each([
+      ['pending', 'enqueue', 'enqueue'],
+      ['pending+active', 'enqueue', 'enqueue'],
+      ['pending', 'claimOrEnqueue', 'claimOrEnqueue'],
+      ['pending+active', 'claimOrEnqueue', 'claimOrEnqueue'],
+      ['pending', 'claimOrEnqueue', 'enqueue'],
+      ['pending+active', 'claimOrEnqueue', 'enqueue'],
+      ['pending', 'enqueue', 'claimOrEnqueue'],
+      ['pending+active', 'enqueue', 'claimOrEnqueue'],
+    ] as const)('rejects %s %s when a competing %s wins the first insert', async (scope, first, second) => {
+      const key = 'first-claims'
+      const otherScope = scope === 'pending' ? 'pending+active' : 'pending'
+      const insert = collection.insertOne.bind(collection)
+      // Force the winning producer between the loser's reads and its insert.
+      vi.spyOn(collection, 'insertOne').mockImplementationOnce(async (doc, options) => {
+        expect(await backend[second]('winner', {}, { dedupeKey: key, dedupeScope: otherScope }))
+          .not.toBeNull()
+        return insert(doc, options)
+      })
+      await expect(backend[first]('loser', {}, { dedupeKey: key, dedupeScope: scope }))
+        .rejects.toBeInstanceOf(DedupeScopeConflictError)
+      const docs = await collection.find({ dedupeKey: key }).toArray()
+      expect(docs.map(job => [job.type, job.dedupeScope])).toEqual([['winner', otherScope]])
+    })
+
+    it('rejects a latest follower if the key changes scope before its upsert', async () => {
+      const dedupeKey = 'latest'
+      const options = { dedupeKey, dedupeScope: 'pending', coalesce: 'latest' } as const
+      const owner = await backend.claimOrEnqueue('sync', {}, options)
+      const update = collection.updateOne.bind(collection)
+      vi.spyOn(collection, 'updateOne').mockImplementation(async (filter, change, opts) => {
+        if (opts?.upsert) {
+          await owner!.complete()
+          await backend.claimOrEnqueue('new-owner', {}, { dedupeKey })
+        }
+        return update(filter, change, opts)
+      })
+      await expect(backend.claimOrEnqueue('sync', {}, options))
+        .rejects.toBeInstanceOf(DedupeScopeConflictError)
+      expect(await collection.countDocuments({ dedupeKey, status: 'pending' })).toBe(0)
+      expect(await collection.countDocuments({ dedupeKey, status: 'active', type: 'new-owner' })).toBe(1)
     })
 
     it('claimOrEnqueue rejects the second scope while the first is live', async () => {
