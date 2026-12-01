@@ -1,6 +1,6 @@
 # Durabl protocol models
 
-From the repository root, run the bounded safety checks and three expected counterexamples with Everystate 0.4.6.
+From the repository root, run the bounded safety checks, implementation traces and three expected counterexamples with Everystate 0.4.6.
 
 ```sh
 npm run build
@@ -34,4 +34,16 @@ The Node 22 CI job builds the library and runs every model on each pull request.
 
 When changing a modeled protocol, exercise the changed transition through a public entry point and record its observable result in the adapter. Keep nondeterministic choices, time bounds, and unobserved state explicit. Historical configurations check that an intentionally broken protocol still produces the expected violation. An additional `.cfg` declares its module, verdict type and property name in a `\* expect:` comment.
 
-The lease adapter covers the heartbeat during recovery. Models without a trace adapter receive exhaustive bounded model checks only. A conforming trace covers the ordering it observed; Mongo integration tests and generated scenarios continue to exercise other orderings.
+Each of the seven model configurations requires its trace adapter. Removing a required adapter fails the check.
+
+| Adapter | Observed implementation scenario |
+| --- | --- |
+| Lease | A worker heartbeats after the Mongo reaper reads an expired job and before its recovery write. |
+| Lifecycle | Release a claim, reclaim and fail it, manually retry it, then supersede it when its pending follower covers a later failure. |
+| Receipts | Discard a release acknowledgment, reclaim with a new token, then retry the old release and complete the new claim. Observe the Mongo receipts and returned results. |
+| Coalescing | Insert a pending follower, replace its payload, finish the active job and claim the replacement. Observe the stored payloads after each Mongo write. |
+| Admission | An inline handler holds the single slot while another caller waits. Shutdown cancels the waiter and the running handler releases the slot. |
+| Replay | Interrupt a step after its journal append. Resume through the built orchestration test harness and observe the invocation count, idempotency key and returned result. |
+| Watcher | Interrupt a live Mongo change stream with an error and close event. Observe the reconnect timer, the new stream, the catch-up notification and shutdown. |
+
+Each trace checks one ordering. The bounded model checks and existing integration tests cover additional cases.

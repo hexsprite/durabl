@@ -1,17 +1,9 @@
 // Observe the lease at the same Mongo write boundary as the heartbeat regression.
 import { setTimeout as delay } from 'node:timers/promises'
-import { MongoMemoryReplSet } from 'mongodb-memory-server'
-import { MongoClient } from 'mongodb'
-import { MongoJobQueue } from '../dist/index.mjs'
+import { withMongoTrace } from './mongo-trace.mjs'
 
-export default async function trace() {
-  const server = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
-  const client = new MongoClient(server.getUri())
-  try {
-    await client.connect()
-    const queue = new MongoJobQueue({ db: client.db('lease_trace') })
-    await queue.startup()
-    const collection = queue.getCollection()
+export default function trace() {
+  return withMongoTrace(async (queue, collection) => {
     const id = await queue.enqueue('work', {})
     let originalToken
     const snapshot = async () => {
@@ -37,10 +29,6 @@ export default async function trace() {
     }
     const recovered = await queue.recoverStuckJobs(30)
     events.push({ action: 'Recover', state: { ...await snapshot(), revokedFresh: recovered > 0 } })
-    await queue.shutdown()
     return events
-  } finally {
-    await client.close()
-    await server.stop()
-  }
+  })
 }
