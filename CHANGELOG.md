@@ -10,6 +10,10 @@ called out under **BREAKING** below.
 
 ## [Unreleased]
 
+### Fixed
+
+- Restarting the reaper during a recovery sweep waits for that sweep to finish and uses only the new interval.
+
 ## [0.6.2] - 2026-11-17
 
 ### Added
