@@ -15,7 +15,7 @@ import {
   makeFaultyBackend,
   makeRng,
 } from './FaultyBackend'
-import { checkInvariants, type ModelJob } from './queueModel'
+import { checkInvariants, checkNoLostJobs, type ModelJob } from './queueModel'
 
 const job = (over: Partial<ModelJob> = {}): ModelJob => ({
   id: 'j1',
@@ -29,6 +29,10 @@ const job = (over: Partial<ModelJob> = {}): ModelJob => ({
   executions: 0,
   terminalWrites: 0,
   ...over,
+})
+
+it('counts a superseded job as an accounted-for terminal job', () => {
+  expect(checkNoLostJobs([job({ status: 'superseded' })], 1)).toEqual([])
 })
 
 describe('checkInvariants actually detects violations', () => {
