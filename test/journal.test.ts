@@ -100,8 +100,17 @@ describe('serialize: assertSerializable', () => {
 describe('serialize: void sentinel', () => {
   it('round-trips undefined through stored form', () => {
     const stored = toStored(undefined)
-    expect(stored).not.toBeUndefined() // valid BSON
+    expect(stored.result).not.toBeUndefined() // valid BSON
     expect(fromStored(stored)).toBeUndefined()
+  })
+
+  it('replays an existing untagged void record', () => {
+    expect(fromStored({ result: { __durablVoid: true } })).toBeUndefined()
+  })
+
+  it('replays extra fields on an existing object alongside the void flag', () => {
+    const result = { __durablVoid: true, id: 'r-1' }
+    expect(fromStored({ result })).toEqual(result)
   })
 
   it('passes through normal values', () => {

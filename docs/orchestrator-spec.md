@@ -577,7 +577,10 @@ path for long steps.
   keys, cycles. Stripe SDK responses are plain JSON → fine.
 - **Void steps:** `step<void>` is supported. The Orchestrator stores an internal
   completion sentinel for `undefined` top-level results and replays it as
-  `undefined`. Only `undefined` nested inside returned objects remains invalid.
+  `undefined`. A literal object with the sentinel's exact shape has a tag on
+  its journal record, so it replays as data. An existing untagged record with
+  that exact shape still replays as void. Only `undefined` nested inside returned
+  objects remains invalid.
 - **Runtime guard:** `appendStep` runs a cheap EJSON/structured-clone roundtrip
   check; on failure throws `NonSerializableStepResult` naming the step — before
   it corrupts the journal.

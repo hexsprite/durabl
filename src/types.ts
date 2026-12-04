@@ -104,6 +104,8 @@ export interface StepRecord {
   name: string
   /** BSON-serializable result (void steps store an internal sentinel). §8. */
   result: unknown
+  /** Present when a literal step result has the same shape as the void sentinel. */
+  resultIsLiteral?: true
   ts: Date
 }
 

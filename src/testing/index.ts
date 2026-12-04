@@ -116,7 +116,7 @@ export class TestOrchestration<T> {
     this.journal.push({
       seq: BOOTSTRAP_SEQ,
       name: BOOTSTRAP_NAME,
-      result: toStored({
+      ...toStored({
         startedAt: opts.now ?? TEST_STARTED_AT,
         seed: opts.seed ?? TEST_SEED,
       }),
@@ -128,7 +128,7 @@ export class TestOrchestration<T> {
   get steps(): RecordedStep[] {
     return sortBySeq(this.journal)
       .filter((s) => s.seq !== BOOTSTRAP_SEQ)
-      .map((s) => ({ seq: s.seq, name: s.name, result: fromStored(s.result) }))
+      .map((s) => ({ seq: s.seq, name: s.name, result: fromStored(s) }))
   }
 
   /**

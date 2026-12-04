@@ -82,21 +82,27 @@ export function truncateLogMessage(
  */
 const VOID_SENTINEL = { __durablVoid: true } as const
 
-/** Map a step's raw return value to its stored form (void → sentinel). */
-export function toStored(value: unknown): unknown {
-  return value === undefined ? VOID_SENTINEL : value
+type StoredResult = Pick<StepRecord, 'result' | 'resultIsLiteral'>
+
+function isVoidSentinel(value: unknown): boolean {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    (value as { __durablVoid?: unknown }).__durablVoid === true &&
+    Object.prototype.propertyIsEnumerable.call(value, '__durablVoid') &&
+    Object.keys(value).length === 1
+  )
 }
 
-/** Map a stored value back to its runtime form (sentinel → `undefined`). */
-export function fromStored(stored: unknown): unknown {
-  if (
-    stored !== null &&
-    typeof stored === 'object' &&
-    (stored as { __durablVoid?: unknown }).__durablVoid === true
-  ) {
-    return undefined
-  }
-  return stored
+/** Mark a literal collision on the record so the result itself stays intact. */
+export function toStored(value: unknown): StoredResult {
+  if (value === undefined) return { result: VOID_SENTINEL }
+  return isVoidSentinel(value) ? { result: value, resultIsLiteral: true } : { result: value }
+}
+
+/** Decode untagged legacy void records by their exact stored shape. */
+export function fromStored({ result, resultIsLiteral }: StoredResult): unknown {
+  return !resultIsLiteral && isVoidSentinel(result) ? undefined : result
 }
 
 /**

@@ -123,7 +123,7 @@ export function buildContext<T>(
   // one stable seed. Runs that never call now()/uuid() pay nothing.
   const recordedBootstrap = steps.find((s) => s.seq === BOOTSTRAP_SEQ)
   let bootstrap: BootstrapValues | undefined = recordedBootstrap
-    ? (fromStored(recordedBootstrap.result) as BootstrapValues)
+    ? (fromStored(recordedBootstrap) as BootstrapValues)
     : undefined
   /**
    * Pending durable write of a freshly minted bootstrap. `step()` awaits it
@@ -142,7 +142,7 @@ export function buildContext<T>(
     const record: StepRecord = {
       seq: BOOTSTRAP_SEQ,
       name: BOOTSTRAP_NAME,
-      result: toStored(bootstrap),
+      ...toStored(bootstrap),
       ts: new Date(),
     }
     bootstrapAppend = journal
@@ -187,7 +187,7 @@ export function buildContext<T>(
       // Divergence detected on resume → fatal (§6). Shared predicate so the
       // read-time and append-time checks cannot drift apart.
       assertStepMatches(job.id, seq, recorded.name, name)
-      return fromStored(recorded.result) as R
+      return fromStored(recorded) as R
     }
 
     const idempotencyKey =
@@ -205,7 +205,7 @@ export function buildContext<T>(
     const record: StepRecord = {
       seq,
       name,
-      result: toStored(result),
+      ...toStored(result),
       ts: new Date(),
     }
     // Durable-write ordering: a freshly minted bootstrap must land before any
@@ -217,7 +217,7 @@ export function buildContext<T>(
       // Driver-retry ambiguity after a successful write: return the stored
       // value (carried on the result — no journal re-read) rather than
       // appending a duplicate (§3.6).
-      return fromStored(outcome.existing.result) as R
+      return fromStored(outcome.existing) as R
     }
     journalBySeq.set(seq, record)
     return result
