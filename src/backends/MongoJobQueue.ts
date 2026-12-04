@@ -103,22 +103,16 @@ type JobAvailableListener = (type: string) => void
  */
 const DEFAULT_REAPER_BATCH_SIZE = 1000
 
-/**
- * How many dedupe-blocked candidates one {@link MongoJobQueue.claimNext} call
- * will step over before yielding to the poll loop.
- *
- * Each skip costs a round trip, so an unbounded loop turns one claim into an
- * unbounded number of them precisely when the queue is most contended. Yielding
- * is cheap and safe: the poll loop returns shortly, and a key that frees up in
- * the meantime is claimable then.
- */
-const MAX_DEDUPE_SKIPS = 20
+/** Bound the attempted writes in each claim loop. */
+const MAX_CLAIM_ATTEMPTS = 21
 /** Maximum upsert retries after a concurrent pending-follower insert wins. */
 const MAX_LATEST_COALESCE_ATTEMPTS = 3
 /** Default page size for the dead-letter listing (`listFailed`). */
 const DEFAULT_LIST_FAILED_LIMIT = 100
 /** Hard ceiling on one `listFailed` page, whatever the caller asked for. */
 const MAX_LIST_FAILED_LIMIT = 1000
+
+const CLAIM_ORDER = { priority: 1, runAt: 1 } as const
 
 /** Fields returned by hot claim reads; journals and receipts can be megabytes. */
 const CLAIMED_JOB_PROJECTION = {
@@ -510,17 +504,16 @@ export class MongoJobQueue implements IJobQueueBackend {
   async claimNext<T>(type: string): Promise<Job<T> | null> {
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
+    const due: Filter<JobDoc> = { type, status: 'pending', runAt: { $lte: now } }
     // dedupeKeys whose active slot is already taken, discovered as we go. The
     // sort picks the best candidate; if that candidate's key is held, it would
     // win the sort again on every retry, so it has to be excluded explicitly or
     // the loop spins on it.
     const blockedKeys: string[] = []
 
-    for (let attempt = 0; attempt <= MAX_DEDUPE_SKIPS; attempt++) {
+    for (let attempt = 0; attempt < MAX_CLAIM_ATTEMPTS; attempt++) {
       const filter: Filter<JobDoc> = {
-        type,
-        status: 'pending',
-        runAt: { $lte: now },
+        ...due,
         ...(blockedKeys.length ? { dedupeKey: { $nin: blockedKeys } } : {}),
       }
 
@@ -553,14 +546,58 @@ export class MongoJobQueue implements IJobQueueBackend {
       }
     }
 
-    // Exhausted the skip budget. Unbounded retrying would turn one claim into
-    // an unbounded number of round trips on a deeply contended backlog, so we
-    // yield instead: the poll loop comes back, and any key that frees up in the
-    // meantime is claimable then.
-    this.logger.debug(
-      { type, blocked: blockedKeys.length },
-      'claimNext yielded: dedupe-blocked candidates exceeded skip budget',
-    )
+    return this.claimUnblocked<T>(due)
+  }
+
+  /**
+   * Look past a deep contended prefix in one read. The initial claim loop
+   * starts at the head on every poll, so yielding there would keep hitting
+   * the same prefix while all its keys remain held.
+   */
+  private async claimUnblocked<T>(due: Filter<JobDoc>): Promise<Job<T> | null> {
+    const candidates = await this.collection.aggregate<Pick<JobDoc, '_id'>>([
+      { $match: due },
+      { $sort: CLAIM_ORDER },
+      { $project: { dedupeKey: 1 } },
+      {
+        $lookup: {
+          from: this.collection.collectionName,
+          localField: 'dedupeKey',
+          foreignField: 'dedupeKey',
+          pipeline: [
+            // This predicate can use the existing active-slot partial index.
+            // Empty and missing keys occupy no slot.
+            { $match: { status: 'active', dedupeKey: { $gt: '' } } },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: 'activeRun',
+        },
+      },
+      { $match: { 'activeRun.0': { $exists: false } } },
+      { $limit: MAX_CLAIM_ATTEMPTS },
+      { $project: { _id: 1 } },
+    ], { readPreference: 'primary' }).toArray()
+
+    // Recheck eligibility in the write. Another worker may win a candidate
+    // or take its key between the read and the claim.
+    for (const { _id } of candidates) {
+      const claimLocalMs = this.clock.localMs()
+      try {
+        const doc = await this.claimOne<T>(
+          { ...due, _id },
+          this.clock.fromLocal(claimLocalMs),
+        )
+        if (!doc) continue
+        if (doc.status === 'failed') {
+          this.warnSpentClaim(doc._id, doc.type)
+          continue
+        }
+        return this.stampLocalClaim(jobDocToJob(doc, true), claimLocalMs)
+      } catch (err) {
+        if (dedupeKeyFromDuplicateError(err) === null) throw err
+      }
+    }
     return null
   }
 
@@ -571,7 +608,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
     // Each spent job takes one pass. The loop is bounded like `claimNext`.
-    for (let pass = 0; pass <= MAX_DEDUPE_SKIPS; pass++) {
+    for (let pass = 0; pass < MAX_CLAIM_ATTEMPTS; pass++) {
       try {
         const doc = await this.claimOne<T>(
           { type, dedupeKey, status: 'pending', runAt: { $lte: now } },
@@ -663,7 +700,7 @@ export class MongoJobQueue implements IJobQueueBackend {
         },
       ],
       {
-        sort: { priority: 1, runAt: 1 },
+        sort: CLAIM_ORDER,
         returnDocument: 'after',
         projection: { ...CLAIMED_JOB_PROJECTION },
       },

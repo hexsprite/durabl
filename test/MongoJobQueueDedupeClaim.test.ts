@@ -14,8 +14,8 @@
  * tests assert both that contention is invisible to the caller AND that no key
  * ever has two active jobs.
  */
-import type { Collection, Db } from 'mongodb'
-import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Collection, Db, Document, Filter, FindOneAndUpdateOptions, UpdateFilter } from 'mongodb'
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { MongoJobQueue } from '../src/backends/MongoJobQueue'
 import { CLAIM_INDEX_NAME } from '../src/backends/mongoJobIndexes'
@@ -83,6 +83,45 @@ describe('MongoJobQueue claimNext: dedupe-blocked candidates', () => {
 
     const claimed = await backend.claimNext<{ user: string }>('sync')
     expect(claimed?.data.user).toBe('free')
+  })
+
+  it('fills a claim from the fallback batch when a rival takes its first candidate', async () => {
+    for (let i = 0; i < 21; i++) {
+      const options = { ...single(`held-${i}`), priority: 0 }
+      await backend.claimOrEnqueue('sync', {}, options)
+      await backend.enqueue('sync', {}, options)
+    }
+    const first = await backend.enqueue('sync', {}, { ...single('first'), priority: 1 })
+    const second = await backend.enqueue('sync', {}, { priority: 2 })
+    const rival = new MongoJobQueue({ db, collectionName: collection.collectionName })
+    const write = collection.findOneAndUpdate.bind(collection)
+    let rivalToken: string | undefined
+
+    const spy = vi.spyOn(collection, 'findOneAndUpdate').mockImplementation(
+      async (
+        filter: Filter<JobDoc>,
+        update: UpdateFilter<JobDoc> | Document[],
+        options?: FindOneAndUpdateOptions,
+      ) => {
+        if (filter._id === first) {
+          const claimed = await rival.claimNextByKey('sync', 'first')
+          rivalToken = claimed?.claimToken
+        }
+        return options === undefined ? write(filter, update) : write(filter, update, options)
+      },
+    )
+
+    try {
+      const claimed = await backend.claimNext('sync')
+      expect(claimed?.id).toBe(second)
+      expect(rivalToken).toBeDefined()
+      expect(await collection.findOne({ _id: first! })).toMatchObject({
+        status: 'active', attempt: 1, claimToken: rivalToken,
+      })
+    } finally {
+      spy.mockRestore()
+      await rival.shutdown()
+    }
   })
 
   it('never lets a dedupeKey hold two active jobs', async () => {
