@@ -12,6 +12,7 @@ called out under **BREAKING** below.
 
 ### Fixed
 
+- If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.
 - Orchestration retries preserve step results that contain the internal void marker as ordinary data.

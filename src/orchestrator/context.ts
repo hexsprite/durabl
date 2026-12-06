@@ -265,8 +265,19 @@ export function runWithTimeout<R>(
   const unchain = (): void =>
     runSignal?.removeEventListener('abort', onRunAbort)
 
+  // A step fn may throw before it returns a promise. Turn that into a
+  // rejection so the timer and the run-signal listener are always cleaned up;
+  // otherwise the timer later aborts the signal of a step that already failed.
+  const start = (): Promise<R> => {
+    try {
+      return Promise.resolve(fn(controller.signal))
+    } catch (err) {
+      return Promise.reject(err)
+    }
+  }
+
   if (!timeoutMs || timeoutMs <= 0) {
-    return fn(controller.signal).finally(unchain)
+    return start().finally(unchain)
   }
 
   return new Promise<R>((resolve, reject) => {
@@ -275,7 +286,7 @@ export function runWithTimeout<R>(
       unchain()
       reject(new StepTimeout(name, timeoutMs))
     }, timeoutMs)
-    fn(controller.signal).then(
+    start().then(
       (r) => {
         clearTimeout(timer)
         unchain()
