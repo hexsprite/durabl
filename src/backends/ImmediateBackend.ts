@@ -52,6 +52,7 @@ import type {
 
 import { backlogAge } from './backlogAge'
 import { retryBackoffMs } from './backoff'
+import { hasDedupeCollision } from './dedupeSlots'
 import {
   registerInlineProcessor,
   type IJobQueueBackend,
@@ -84,8 +85,7 @@ export class ImmediateBackend implements IJobQueueBackend {
 
   private processors: Map<string, InlineProcessor> = new Map()
   private jobs: Map<string, ImmediateJob> = new Map()
-  private idCounter = 0
-  private activeDedupeKeys: Set<string> = new Set();
+  private idCounter = 0;
 
   [registerInlineProcessor](type: string, processor: InlineProcessor): void {
     this.processors.set(type, processor)
@@ -141,7 +141,6 @@ export class ImmediateBackend implements IJobQueueBackend {
       job.failedAt = new Date()
       job.failureKind = 'retries-exhausted'
       job.failedByLifecycleWrite = true
-      this.releaseDedupeKey(job)
       return false
     }
     this.markClaimed(job)
@@ -187,14 +186,6 @@ export class ImmediateBackend implements IJobQueueBackend {
     }
   }
 
-  /** Free the reservation after a terminal lifecycle transition. */
-  private releaseDedupeKey(job: Job): void {
-    if (!job.dedupeKey || !job.dedupeScope) return
-    this.activeDedupeKeys.delete(
-      this.getDedupeSetKey(job.dedupeKey, job.dedupeScope),
-    )
-  }
-
   async enqueue(
     type: string,
     data: unknown,
@@ -206,19 +197,11 @@ export class ImmediateBackend implements IJobQueueBackend {
     // Check for duplicate
     if (options.dedupeKey) {
       this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
-      const setKey = this.getDedupeSetKey(options.dedupeKey, dedupeScope)
-      if (!processor && dedupeScope === 'pending') {
-        const pendingFollower = [...this.jobs.values()].some(
-          (candidate) =>
-            candidate.dedupeKey === options.dedupeKey &&
-            candidate.dedupeScope === dedupeScope &&
-            candidate.status === 'pending',
-        )
-        if (pendingFollower) return null
-      } else if (this.activeDedupeKeys.has(setKey)) {
+      if (hasDedupeCollision(
+        this.jobs.values(), options.dedupeKey, dedupeScope, processor !== undefined,
+      )) {
         return null
       }
-      this.activeDedupeKeys.add(setKey)
     }
 
     const jobId = this.generateId()
@@ -323,11 +306,6 @@ export class ImmediateBackend implements IJobQueueBackend {
     }
 
     this.jobs.set(jobId, job)
-    if (job.dedupeKey && job.dedupeScope) {
-      this.activeDedupeKeys.add(
-        this.getDedupeSetKey(job.dedupeKey, job.dedupeScope),
-      )
-    }
 
     return this.createHandle(job)
   }
@@ -445,7 +423,6 @@ export class ImmediateBackend implements IJobQueueBackend {
 
     job.status = 'completed'
     job.completedAt = new Date()
-    this.releaseDedupeKey(job)
     return { status: 'completed' }
   }
 
@@ -479,7 +456,6 @@ export class ImmediateBackend implements IJobQueueBackend {
     if (hasPendingFollower) {
       job.status = 'superseded'
       job.failedAt = new Date()
-      this.releaseDedupeKey(job)
       return { status: 'superseded' }
     }
     if (job.attempt >= job.maxAttempts) {
@@ -487,7 +463,6 @@ export class ImmediateBackend implements IJobQueueBackend {
       job.failedAt = new Date()
       job.failureKind = 'retries-exhausted'
       job.failedByLifecycleWrite = true
-      this.releaseDedupeKey(job)
       return { status: 'failed-terminal' }
     }
     // Space retries so a fast failure cannot burn every attempt in one tick.
@@ -511,7 +486,6 @@ export class ImmediateBackend implements IJobQueueBackend {
     job.failureKind = 'fatal'
     job.failedAt = new Date()
     job.failedByLifecycleWrite = true
-    this.releaseDedupeKey(job)
     return { status: 'failed-terminal' }
   }
 
@@ -549,7 +523,6 @@ export class ImmediateBackend implements IJobQueueBackend {
       job.failReason =
         'released: a queued follow-up already covers this work'
       job.failedAt = new Date()
-      this.releaseDedupeKey(job)
       return { status: 'superseded' }
     }
 
@@ -628,9 +601,6 @@ export class ImmediateBackend implements IJobQueueBackend {
         delete job.failReason
         delete job.failedAt
         delete job.failureKind
-        // enqueue() reserved the dedupe key; completion must free it or a
-        // later enqueue with that key is blocked forever.
-        this.releaseDedupeKey(job)
       }
     })
   }
@@ -684,16 +654,7 @@ export class ImmediateBackend implements IJobQueueBackend {
     const job = this.jobs.get(jobId)
     if (!job || job.status !== 'failed') return false
     const scope = job.dedupeScope ?? 'pending+active'
-    const collision =
-      job.dedupeKey !== undefined &&
-      [...this.jobs.values()].some(
-        (candidate) =>
-          candidate !== job &&
-          candidate.dedupeKey === job.dedupeKey &&
-          (candidate.dedupeScope ?? 'pending+active') === scope &&
-          (candidate.status === 'pending' || candidate.status === 'active'),
-      )
-    if (collision) return false
+    if (hasDedupeCollision(this.jobs.values(), job.dedupeKey, scope)) return false
     job.status = 'pending'
     job.attempt = 0
     job.runAt = new Date()
@@ -789,7 +750,6 @@ export class ImmediateBackend implements IJobQueueBackend {
    */
   reset(): void {
     this.jobs.clear()
-    this.activeDedupeKeys.clear()
     this.idCounter = 0
     // Processor registration survives storage resets.
   }

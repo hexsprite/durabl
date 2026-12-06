@@ -175,9 +175,8 @@ export interface IJobQueueBackend {
    * Replay a terminal `failed` job: back to `pending` with `attempt` reset,
    * failure markers cleared, and a log line recording the manual replay.
    *
-   * Returns `false` (never throws) when the job is not terminal-failed —
-   * replaying a live or completed job must be impossible — or when returning it
-   * to `pending` would collide with a live job under the same dedupeKey+scope.
+   * Returns `false` when the job is not terminal-failed, the key's pending slot
+   * is occupied, or a live job holds the key under a different scope.
    */
   retry(jobId: string): Promise<boolean>
 

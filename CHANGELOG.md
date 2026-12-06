@@ -12,6 +12,7 @@ called out under **BREAKING** below.
 
 ### Fixed
 
+- Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.
 - Orchestration retries preserve step results that contain the internal void marker as ordinary data.
 - Restarting the reaper during a recovery sweep waits for that sweep to finish and uses only the new interval.

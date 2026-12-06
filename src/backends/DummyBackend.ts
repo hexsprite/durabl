@@ -44,6 +44,7 @@ import type {
 
 import { backlogAge } from './backlogAge'
 import { retryBackoffMs } from './backoff'
+import { hasDedupeCollision } from './dedupeSlots'
 import type { IJobQueueBackend } from './IJobQueueBackend'
 import {
   DEFAULT_RETENTION_MS,
@@ -187,25 +188,6 @@ export class DummyBackend implements IJobQueueBackend {
   }
 
   /**
-   * Find existing job by dedupeKey respecting dedupeScope
-   */
-  private findByDedupeKey(
-    dedupeKey: string,
-    dedupeScope: 'pending' | 'pending+active',
-  ): RecordedJob | undefined {
-    return this.jobs.find((job) => {
-      if (job.dedupeKey !== dedupeKey) return false
-      if (job.dedupeScope !== dedupeScope) return false
-
-      if (dedupeScope === 'pending') {
-        return job.status === 'pending'
-      } else {
-        return job.status === 'pending' || job.status === 'active'
-      }
-    })
-  }
-
-  /**
    * A dedupeKey names one logical resource; using it under two scopes gets no
    * mutual exclusion between them (they fall under different unique indexes in
    * Mongo), so the mix is rejected instead of silently allowed. Only LIVE
@@ -240,8 +222,7 @@ export class DummyBackend implements IJobQueueBackend {
     // Check for duplicate
     if (options.dedupeKey) {
       this.assertNoScopeConflict(options.dedupeKey, dedupeScope)
-      const existing = this.findByDedupeKey(options.dedupeKey, dedupeScope)
-      if (existing) {
+      if (hasDedupeCollision(this.jobs, options.dedupeKey, dedupeScope)) {
         return null
       }
     }
@@ -700,16 +681,7 @@ export class DummyBackend implements IJobQueueBackend {
     const job = this.jobs.find((j) => j.id === jobId)
     if (!job || job.status !== 'failed') return false
     const scope = job.dedupeScope ?? 'pending+active'
-    const collision =
-      job.dedupeKey !== undefined &&
-      this.jobs.some(
-        (candidate) =>
-          candidate !== job &&
-          candidate.dedupeKey === job.dedupeKey &&
-          (candidate.dedupeScope ?? 'pending+active') === scope &&
-          (candidate.status === 'pending' || candidate.status === 'active'),
-      )
-    if (collision) return false
+    if (hasDedupeCollision(this.jobs, job.dedupeKey, scope)) return false
     job.status = 'pending'
     job.attempt = 0
     job.runAt = new Date()

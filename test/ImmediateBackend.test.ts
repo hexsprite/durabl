@@ -86,6 +86,31 @@ describe('ImmediateBackend', () => {
   })
 
   describe('dedupeKey behavior', () => {
+    it('blocks an inline enqueue while a retried follower is pending after the active run completes', async () => {
+      const options = { dedupeKey: 'shared', dedupeScope: 'pending' as const }
+      const original = await queue.claimOrEnqueue('job', {}, options)
+      expect(original).not.toBeNull()
+      await original!.failFatal('manual retry needed')
+
+      const active = await queue.claimOrEnqueue('job', {}, options)
+      expect(active).not.toBeNull()
+      expect(await queue.retry(original!.id)).toBe(true)
+      await active!.complete()
+
+      let runs = 0
+      queue.process('job', async () => {
+        runs++
+      })
+      expect(await queue.enqueue('job', {}, options)).toBeNull()
+      expect(runs).toBe(0)
+
+      const retried = await backend.claimNextByKey('job', options.dedupeKey)
+      expect(retried?.id).toBe(original!.id)
+      await retried!.complete()
+      expect(await queue.enqueue('job', {}, options)).not.toBeNull()
+      expect(runs).toBe(1)
+    })
+
     it('returns null for duplicate dedupeKey', async () => {
       const first = await backend.claimOrEnqueue(
         'job',
