@@ -44,9 +44,13 @@ called out under `### BREAKING` in the CHANGELOG.
    git push && git push --tags
    ```
 
-The pushed tag runs `.github/workflows/publish.yml`, which re-runs every gate,
-checks the tag against `package.json`, publishes to npm, and creates the GitHub
-Release.
+The pushed tag runs `.github/workflows/publish.yml` in two jobs. `verify` runs
+every gate and cannot publish. `publish` starts only when `verify` passes. It
+installs from the lockfile with install scripts off, builds, checks the tag
+against `package.json`, publishes to npm, and creates the GitHub Release.
+
+To test the workflow without publishing, start it by hand (a
+`workflow_dispatch` run). It stops before the publish step.
 
 The release body is the CHANGELOG section for that version, copied verbatim. If
 the version has no section, the workflow fails before publishing. So step 2 is

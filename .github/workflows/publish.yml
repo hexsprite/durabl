@@ -15,17 +15,16 @@ on:
         required: false
         default: ''
 
+# Each job asks for what it needs. Only `publish` can mint a registry credential.
+permissions:
+  contents: read
+
 jobs:
-  publish:
+  # The gates run project code and packages from outside the lockfile, so this
+  # job holds no publish rights.
+  verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-
-    permissions:
-      # npm trusted publishing exchanges this OIDC token for a short-lived
-      # registry credential. No NPM_TOKEN, no OTP prompt.
-      id-token: write
-      # Needed to create the GitHub Release for the tag.
-      contents: write
 
     env:
       MONGOMS_DOWNLOAD_DIR: ${{ github.workspace }}/.mongodb-binaries
@@ -36,12 +35,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: '22'
-          registry-url: https://registry.npmjs.org
           cache: npm
-
-      # Trusted publishing needs npm 11.5.1 or later. The runner's bundled npm
-      # trails that, so pin a known-good version instead of hoping.
-      - run: npm install -g npm@11.21.3
 
       - name: Cache mongod binary
         uses: actions/cache@v6
@@ -52,7 +46,7 @@ jobs:
 
       - run: npm ci
 
-      # The tag is the release. If the gates fail here, nothing is published.
+      # The tag is the release. If a gate fails here, nothing is published.
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test
@@ -60,6 +54,39 @@ jobs:
       - run: node scripts/check-package.mjs
       - name: Check protocol models and implementation traces
         run: npm exec --yes --package=everystate@0.4.6 -c 'node models/check.mjs'
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      # npm trusted publishing exchanges this OIDC token for a short-lived
+      # registry credential. No NPM_TOKEN, no OTP prompt.
+      id-token: write
+      # Needed to create the GitHub Release for the tag.
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm 11.5.1 or later, and the npm bundled with
+      # Node 22 is older. npm 12 published 0.6.2 (as 12.2.2), blocks dependency
+      # install scripts by default, and ships its own dependencies, so this
+      # resolves nothing else.
+      - run: npm install -g npm@12.2.3 --ignore-scripts
+
+      # With the publish token in reach, install only what the lockfile names
+      # and run none of its install scripts.
+      - run: npm ci --ignore-scripts
+
+      # Proves the build works without install scripts, on a dry run too.
+      - run: npm run build
 
       # On a tag, the tag must name the version in package.json. Without this
       # check a mistyped tag republishes the version already on the registry.
