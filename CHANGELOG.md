@@ -26,6 +26,7 @@ called out under **BREAKING** below.
 - After a change stream reconnects, each processor fills all its free slots. Before, it started one job.
 - An async `onJobEvent` sink that rejects is logged as a warning. Before, it raised an unhandled rejection, which ends the process by default.
 - With `installSignalHandlers`, a second SIGTERM or SIGINT during the drain is logged and the drain finishes. Before, a repeat of the same signal killed the process in the middle of a job. After the drain, Durabl sends that signal to the process again, so a framework that re-raises SIGTERM to exit (NestJS `enableShutdownHooks`) still exits.
+- `shutdown()` waits at most one second for the backend to close. Before, it could hang while Mongo did not answer.
 - `JobQueue` rejects a `visibilityTimeoutMs` above 2147483647 (about 24.8 days). Before, such a value aborted every run about 1ms after its claim.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.

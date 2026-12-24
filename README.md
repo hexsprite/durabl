@@ -541,10 +541,10 @@ Shutdown waits for in-flight claims and managed runs until the timeout. It then 
 It releases each remaining claim to the due pending queue without consuming an attempt: `release()` gives the claim's attempt back, so `attempt` returns to its value before the claim.
 A claim never starts a pending job with `attempt >= maxAttempts`. It fails that job as `retries-exhausted` and takes the next one.
 If a pending follower blocks release, shutdown marks the old claim `superseded` because the follower already preserves the work.
-Release writes have a separate one-second bound, so a broken backend cannot block shutdown. A release that throws is retried inside that bound.
+Release writes have a separate one-second bound, and so does closing the backend, so a broken backend cannot block shutdown. A release that throws is retried inside that bound.
 
 The timeout must fit inside the platform kill deadline.
-If the platform sends `SIGKILL` after 30 seconds, use a timeout of less than 30 seconds.
+If the platform sends `SIGKILL` after 30 seconds, use a timeout of less than 28 seconds, because those two bounds can add two seconds.
 
 A repeated signal during the drain is logged, and the drain finishes. Durabl then removes its listeners and sends that signal to the process again.
 So a framework that re-raises the signal to exit, such as NestJS with `enableShutdownHooks()`, still exits, but only after the drain.
