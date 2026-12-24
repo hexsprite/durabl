@@ -53,15 +53,20 @@ export default [
     },
   },
   {
-    // Runnable examples are plain Node ESM, not library source: they run in a
-    // terminal, so `console` is the correct output channel and Node globals are
+    // Runnable examples and repo scripts are plain Node ESM, not library source:
+    // they run in a terminal, so `console` is the correct output channel and Node globals are
     // real. Linting them at all is deliberate — a broken example is a broken
     // first impression.
-    files: ['examples/**/*.mjs'],
+    files: ['examples/**/*.mjs', 'scripts/**/*.mjs'],
     languageOptions: {
       ecmaVersion: 2022,
       sourceType: 'module',
-      globals: { console: 'readonly', process: 'readonly', setTimeout: 'readonly' },
+      globals: {
+        console: 'readonly',
+        process: 'readonly',
+        setTimeout: 'readonly',
+        URL: 'readonly',
+      },
     },
     rules: {
       'no-console': 'off',

@@ -6,6 +6,10 @@ export default defineConfig({
   entry: ['src/index.ts', 'src/eslint/index.ts', 'src/testing/index.ts'],
   format: ['esm', 'cjs'],
   dts: true,
+  // ESM splits shared modules into chunks by default; CommonJS does not. Without
+  // this, each CJS entry gets its own copy of the error classes and
+  // `instanceof` fails across `durabl` and `durabl/testing`.
+  splitting: true,
   clean: true,
   sourcemap: true,
   target: 'node22',
