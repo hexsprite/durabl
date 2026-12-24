@@ -24,7 +24,9 @@ called out under **BREAKING** below.
 - When a claim started by an enqueue or a change-stream event fails, the worker retries after the error backoff (1s at first). Before, it waited for the next poll.
 - After a database outage, an idle worker returns to its normal poll interval as soon as a claim gets an answer. Before, it kept the outage backoff, up to 60s, until it claimed a job. A burst of failed claims now counts as one failure when the backoff grows.
 - After a change stream reconnects, each processor fills all its free slots. Before, it started one job.
+- An async `onJobEvent` sink that rejects is logged as a warning. Before, it raised an unhandled rejection, which ends the process by default.
 - With `installSignalHandlers`, a second SIGTERM or SIGINT during the drain is logged and the drain finishes. Before, a repeat of the same signal killed the process in the middle of a job. After the drain, the signal has its default effect again.
+- `JobQueue` rejects a `visibilityTimeoutMs` above 2147483647 (about 24.8 days). Before, such a value aborted every run about 1ms after its claim.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.

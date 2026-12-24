@@ -226,4 +226,41 @@ describe('JobQueue onJobEvent', () => {
       saturated: false,
     })
   })
+
+  // Symptom (du-h0n): TypeScript accepts an async sink, and its rejection was
+  // never handled. Node exits on an unhandled rejection by default.
+  it('logs a rejecting async sink and raises no unhandled rejection', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (err: unknown) => unhandled.push(err)
+    // Vitest listens too, and would fail the run. Take its place for this test.
+    const others = process.listeners('unhandledRejection')
+    process.removeAllListeners('unhandledRejection')
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const failure = new Error('metrics endpoint down')
+      const warn = vi.fn()
+      const logger = { ...silent, warn, child: () => logger }
+      const queue = new JobQueue(
+        makeBackend({ recoverStuckJobs: vi.fn().mockResolvedValue(1) }),
+        logger,
+        {
+          onJobEvent: async () => {
+            throw failure
+          },
+        },
+      )
+      await queue.startReaper(60_000)
+      await new Promise((r) => setTimeout(r, 10))
+      await queue.shutdown(0)
+
+      expect(unhandled).toEqual([])
+      expect(warn).toHaveBeenCalledWith(
+        { err: failure, kind: 'reaper-recovered' },
+        'onJobEvent sink threw',
+      )
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+      for (const listener of others) process.on('unhandledRejection', listener)
+    }
+  })
 })

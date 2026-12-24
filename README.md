@@ -116,6 +116,7 @@ if (result.status === 'started') {
 Periodic sweeps continue after a failed startup sweep. A later call returns `{ status: 'already-running' }`.
 
 Set `visibilityTimeoutMs` in the `JobQueue` constructor. The queue uses this value for managed heartbeats and reaper sweeps.
+The maximum is 2147483647 (about 24.8 days), the longest delay a Node timer can hold.
 Restarting waits for any previous sweep to finish before beginning a new startup sweep.
 The timer does not keep the process alive. `stopReaper()` and `shutdown()` stop it.
 
