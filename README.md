@@ -32,7 +32,7 @@ I stole the good ideas (pluggable backends from Django's task framework, the ded
 - **Push/poll hybrid.** MongoDB change streams provide fast pickup. The poll loop remains a safety net.
 - **Pluggable backends.** `MongoJobQueue` is the production backend. `DummyBackend` records calls. `ImmediateBackend` runs `queue.process` handlers during `enqueue`.
 - **Opt-in durable orchestration.** `Orchestrator` journals completed steps and skips them on resume while reusing the queue's claims, leases, and retries.
-- **Version-gated startup hooks.** `createVersionGate` runs startup work only for the process carrying the newest version, so an older process booting beside a newer one during a rolling deploy can't undo its work.
+- **Version-gated startup hooks.** `createVersionGate` runs startup work only for the process carrying the newest version, so an older process that boots after a newer one starts its hooks skips its own.
 
 ## Install
 
@@ -232,7 +232,7 @@ retry startup. Terminal history can stay in place.
 
 A rolling deploy runs an old process beside a new one. Startup work that runs on every boot — index creation, `collMod` validators, migrations — reapplies on whichever process boots last. An older process booting after a newer one can silently undo the newer process's schema.
 
-`createVersionGate` fixes the order. It records the newest version any process has seen in a singleton Mongo document. A process skips its registered hooks when its own version is older than the record.
+`createVersionGate` fixes the order. It records a version in a singleton Mongo document before that version runs its hooks. A process skips its registered hooks when its own version is older than the record.
 
 ```typescript
 import { buildTimestampFromFile, createVersionGate } from 'durabl'
@@ -250,7 +250,24 @@ await runIfNewest.run() // once, at the end of startup
 
 `buildTimestampFromFile()` stats the running entrypoint (`process.argv[1]` by default) and returns its mtime as epoch milliseconds. Any ordered value works for `version`: a CI run number, a build number, or epoch milliseconds. An unordered value, like a git SHA, does not — the gate cannot tell which of two SHAs is newer. Pass a SHA or image digest as `revision` instead. Durabl records it for debugging, but never compares it.
 
-Two processes at the identical version both run the hooks. Nothing locks between them. The gate solves ordering, not exclusion, so registered hooks must be idempotent regardless — they run on every boot of the newest version.
+The gate gives these guarantees when boots overlap:
+
+- **The newer process starts first.** An older process that boots during or after the newer hooks skips all of its own.
+- **The older process starts first.** It checks the record again before each hook and stops when a newer version has started. `run()` then returns `ran: false`, with `hooksRun` set to the number of hooks that finished. A hook that is already running cannot be stopped, so that one hook can finish after the newer hooks. If it was the last hook, `run()` returns `ran: true` and logs a warning. Keep each hook short, and register separate hooks for separate work.
+- **A process dies during a hook.** A later boot of the same or a newer version runs its hooks. An older version still skips, because the newer hooks may have run in part.
+- **A hook throws.** `run()` rejects. It puts back the record it replaced, so an older version that boots afterwards can run its own hooks. It leaves the record alone if another process at the same version also started, because that one may have finished.
+- **Two processes have the identical version.** Both run the hooks. Nothing locks between them.
+
+A rollback can still find its hooks skipped after a newer version failed. This happens in these cases:
+
+- The failed version died mid-hook, even if it later restarted and threw.
+- Two or more processes at the failed version overlapped, and all of them threw.
+- Two newer versions overlapped, and both threw.
+- The older version booted while the failing hook was still running.
+
+In the last case, if the record went back, restart the older version. In the others, first check what the newer hooks changed. Then delete the gate's document (`_id: 'default'` in the `versionGates` collection, unless you set `gateId` or `collectionName`) and restart the older version. Its hooks then run.
+
+The gate solves ordering, not exclusion. Registered hooks must be idempotent, because they run on every boot of the newest version.
 
 ## Testing your jobs
 

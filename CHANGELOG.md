@@ -29,6 +29,8 @@ called out under **BREAKING** below.
 - `shutdown()` waits at most one second for the backend to close. Before, it could hang while Mongo did not answer.
 - With `clock: 'server'`, an enqueue, claim, retry or reaper sweep made before `startup()` measures the server clock first. Before, on a host with a skewed clock, a job could run early, wait too long, or run twice at once.
 - `JobQueue` rejects a `visibilityTimeoutMs` above 2147483647 (about 24.8 days). Before, such a value aborted every run about 1ms after its claim.
+- `createVersionGate()` now records its version before the hooks run, so an older process that boots while newer hooks are running skips its own. An older process that started first stops before its next hook and returns `ran: false`. The stored `version` now means that version started its hooks, not that it finished them. A process killed in the middle of a hook leaves its version recorded, so older versions then skip their hooks. If a hook throws, the record it replaced is put back, unless another process at the same version also started. The README says how to recover if a rollback is still locked out.
+- `createVersionGate()` rejects if the stored version is not a number. Before, it ran the hooks and never recorded the new version.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.
