@@ -262,10 +262,13 @@ A rollback can still find its hooks skipped after a newer version failed. This h
 
 - The failed version died mid-hook, even if it later restarted and threw.
 - Two or more processes at the failed version overlapped, and all of them threw.
-- Two newer versions overlapped, and both threw.
+- Two newer versions overlapped, and the newest one threw.
+- The write that puts the record back also failed, for example because Mongo was unreachable. The gate logs a warning.
 - The older version booted while the failing hook was still running.
 
 In the last case, if the record went back, restart the older version. In the others, first check what the newer hooks changed. Then delete the gate's document (`_id: 'default'` in the `versionGates` collection, unless you set `gateId` or `collectionName`) and restart the older version. Its hooks then run.
+
+These guarantees need this gate in every process. During the first rolling deploy from Durabl 0.6.2 or earlier, the old processes do not check again between hooks. If a newer hook throws in that deploy, the record of an old process that finished meanwhile can be lost.
 
 The gate solves ordering, not exclusion. Registered hooks must be idempotent, because they run on every boot of the newest version.
 
