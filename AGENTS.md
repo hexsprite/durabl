@@ -59,7 +59,7 @@ Two layers, split on purpose:
 2. **present, returns `null`** — push capable but disabled (`useChangeStreams` off); fall back to polling.
 3. **present, returns unsubscribe fn** — push active; bump poll to the 60s safety-net (`PUSH_POLL_INTERVAL_MS`) and lean on the stream.
 
-A change-stream reconnect emits an **empty-string `''`** sentinel — a catch-up nudge meaning "re-poll any registered processor", not a real job type. Callers must treat `''` accordingly. The poll loop always stays alive as a safety net even when push is active.
+Every change-stream open, the first one included, emits an **empty-string `''`** sentinel — a catch-up nudge meaning "re-poll any registered processor", not a real job type. Callers must treat `''` accordingly. The poll loop always stays alive as a safety net even when push is active.
 
 ## Conventions
 

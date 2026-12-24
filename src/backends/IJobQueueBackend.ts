@@ -255,9 +255,9 @@ export interface IJobQueueBackend {
    * job document is inserted.
    *
    * The listener may also be invoked with an **empty string** `''` as a
-   * catch-up sentinel — for example, after a MongoDB change stream
-   * reconnect, to nudge processors to re-poll for any jobs that landed
-   * during the gap. Callers should treat an empty-string type as "try any
+   * catch-up sentinel — for example, each time a MongoDB change stream
+   * opens, on startup and on a reconnect, to nudge processors to re-poll for
+   * any jobs that landed before the stream could report them. Callers should treat an empty-string type as "try any
    * registered processor" rather than looking up a specific queue.
    *
    * ## Return value semantics
