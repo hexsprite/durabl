@@ -441,7 +441,7 @@ There, `lease-lost` also covers a job that is finished, failed or deleted. Stop 
 
 In a managed run, the first check that finds the problem decides the event:
 
-- If a heartbeat finds that the claim no longer holds the job, for any reason, the queue aborts `ctx.signal` and emits `lease-lost`. The same happens if no heartbeat is confirmed for a full `visibilityTimeoutMs`, if a terminal write returns `lease-lost`, or if an orchestration step finds the claim gone when it saves its result.
+- If a heartbeat finds that the claim no longer holds the job, for any reason, the queue aborts `ctx.signal` and emits `lease-lost`. The same happens if no heartbeat is confirmed for a full `visibilityTimeoutMs`, if `complete()`, `fail()` or `failFatal()` returns `lease-lost`, or if an orchestration step finds the claim gone when it saves its result.
 - If a terminal write returns `already-terminal` or `not-found`, that result emits no event.
 
 Do not use `lease-lost` events as an exact count of lost runs. A run can end with no event, and a run whose terminal write outlasts its lease can emit `lease-lost` twice.
@@ -681,8 +681,9 @@ interface OrchestratorContext {
   // Escape hatch; auto-heartbeat already runs. 'lease-lost' means this claim no
   // longer holds the job. The run signal aborts and the next step() throws.
   heartbeat(): Promise<'heartbeated' | 'lease-lost'>
-  // Run-level abort: fires on lease loss or maxDurationMs breach. step()
-  // refuses to start once aborted; thread it into long non-step work.
+  // Run-level abort: fires on lease loss, maxDurationMs breach or queue
+  // shutdown. step() refuses to start once aborted; thread it into long
+  // non-step work.
   signal: AbortSignal
 }
 ```
