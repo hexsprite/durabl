@@ -449,7 +449,9 @@ export class JobQueue {
     // Several wakes may share the one flag, so a job found for it can have
     // others behind it.
     if (state.rescan || (takesOverWake && job)) void this.fillSlots(state)
-    return job !== null
+    // Not `!== null`: an untyped backend may resolve undefined, and fillSlots
+    // would loop on it forever.
+    return Boolean(job)
   }
 
   /**
