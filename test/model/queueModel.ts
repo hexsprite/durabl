@@ -30,6 +30,8 @@ export interface ModelJob extends ModelJobSpec {
   executions: number
   /** Terminal writes applied. More than one is a defect. */
   terminalWrites: number
+  /** The whole stored job, serialized: any write to it changes this. */
+  raw?: string
 }
 
 /** The operations a generated scenario is built from. */
