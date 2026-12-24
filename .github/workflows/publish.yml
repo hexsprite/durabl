@@ -18,6 +18,7 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     permissions:
       # npm trusted publishing exchanges this OIDC token for a short-lived
@@ -40,7 +41,7 @@ jobs:
 
       # Trusted publishing needs npm 11.5.1 or later. The runner's bundled npm
       # trails that, so pin a known-good version instead of hoping.
-      - run: npm install -g npm@latest
+      - run: npm install -g npm@11.21.3
 
       - name: Cache mongod binary
         uses: actions/cache@v6
@@ -57,6 +58,8 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: node scripts/check-package.mjs
+      - name: Check protocol models and implementation traces
+        run: npm exec --yes --package=everystate@0.4.6 -c 'node models/check.mjs'
 
       # On a tag, the tag must name the version in package.json. Without this
       # check a mistyped tag republishes the version already on the registry.
