@@ -18,6 +18,7 @@ called out under **BREAKING** below.
 - In CommonJS, errors thrown by `durabl/testing` are now `instanceof` the error classes that `durabl` exports.
 - `import durabl from 'durabl/eslint'` has the correct type under `nodenext` module resolution. Each entry point now ships separate types for `import` and `require`. If your TypeScript project passes durabl objects between ESM and CommonJS files, import durabl from one format, or it no longer compiles.
 - The quickstart example runs again: it no longer calls the removed `ctx.complete()`, and it exits non-zero if its jobs do not complete.
+- `shutdown()` waits, inside its timeout, for claims already sent to the backend and releases any job they return. Before, it could resolve first, and a host that then closed its Mongo client left the job `active` with an attempt spent until the reaper ran.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.

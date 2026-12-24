@@ -143,4 +143,122 @@ describe('JobQueue.shutdown()', () => {
     await second.shutdown(1000)
     expect(seen).toEqual([1])
   })
+
+  /** A queue whose one claim has been sent, with its reply held back. */
+  async function withClaimInFlight() {
+    const backend = new DummyBackend()
+    let reply!: () => void
+    const replied = new Promise<void>((resolve) => {
+      reply = resolve
+    })
+    let sent = false
+    const claimNext = backend.claimNext.bind(backend)
+    backend.claimNext = async <T,>(type: string) => {
+      const job = await claimNext<T>(type)
+      sent = true
+      await replied
+      return job
+    }
+    const queue = new JobQueue(backend, silentLogger)
+    let ran = false
+    queue.process('late', async () => {
+      ran = true
+    })
+    await queue.enqueue('late', {}, { maxAttempts: 1 })
+    await waitUntil(() => sent)
+    return { backend, queue, reply, ran: () => ran }
+  }
+
+  // Symptom (du-io9): shutdown resolved while claimNext was in flight. The host
+  // closed its client, the late claim could not be released, and the job sat
+  // active with an attempt spent until the reaper ran.
+  it('waits for an in-flight claim and hands its job back', async () => {
+    const { backend, queue, reply } = await withClaimInFlight()
+
+    let resolved = false
+    const shutdown = queue.shutdown(5000).then(() => {
+      resolved = true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(resolved).toBe(false)
+
+    reply()
+    await shutdown
+    expect(backend.jobs[0]).toMatchObject({ status: 'pending', attempt: 0 })
+  })
+
+  it('never starts the handler for a claim that lands after shutdown began', async () => {
+    const { queue, reply, ran } = await withClaimInFlight()
+
+    const shutdown = queue.shutdown(5000)
+    reply()
+    await shutdown
+    await new Promise((r) => setTimeout(r, 20))
+
+    expect(ran()).toBe(false)
+  })
+
+  it('resolves at its deadline when a claim hangs', async () => {
+    const { queue } = await withClaimInFlight()
+
+    const started = Date.now()
+    await queue.shutdown(100)
+    const elapsed = Date.now() - started
+
+    expect(elapsed).toBeGreaterThanOrEqual(95)
+    expect(elapsed).toBeLessThan(1000)
+  })
+
+  it('waits for an in-flight claimOrEnqueue and hands its job back', async () => {
+    const backend = new DummyBackend()
+    const claimOrEnqueue = backend.claimOrEnqueue.bind(backend)
+    backend.claimOrEnqueue = async <T,>(type: string, data: T) => {
+      const handle = await claimOrEnqueue(type, data)
+      await new Promise((r) => setTimeout(r, 20))
+      return handle
+    }
+    const queue = new JobQueue(backend, silentLogger)
+    const claim = queue.claimOrEnqueue('late', {})
+    const rejected = expect(claim).rejects.toThrow('shutting down')
+
+    await queue.shutdown(5000)
+
+    expect(backend.jobs[0]).toMatchObject({ status: 'pending', attempt: 0 })
+    await rejected
+  })
+
+  it('waits for an in-flight follower claim and hands its job back', async () => {
+    const backend = new DummyBackend()
+    let reply!: () => void
+    const replied = new Promise<void>((resolve) => {
+      reply = resolve
+    })
+    let sent = false
+    const claimNextByKey = backend.claimNextByKey.bind(backend)
+    backend.claimNextByKey = async <T,>(type: string, key: string) => {
+      const handle = await claimNextByKey<T>(type, key)
+      sent = true
+      await replied
+      return handle
+    }
+    const queue = new JobQueue(backend, silentLogger)
+    const options = { dedupeKey: 'k', dedupeScope: 'pending' as const }
+    const leader = await queue.claimOrEnqueue('late', 'leader', options)
+    await queue.enqueue('late', 'follower', options)
+    const ran: unknown[] = []
+    const chain = queue
+      .runClaimed(leader!, async (job) => {
+        ran.push(job.data)
+      })
+      .catch(() => undefined)
+    await waitUntil(() => sent)
+
+    setTimeout(reply, 20)
+    await queue.shutdown(5000)
+
+    const follower = backend.jobs.find((job) => job.data === 'follower')
+    expect(follower).toMatchObject({ status: 'pending', attempt: 0 })
+    await chain
+    expect(ran).toEqual(['leader'])
+  })
 })

@@ -176,6 +176,10 @@ export class JobQueue {
   private signalDrain: Promise<void> | null = null
   /** Claims currently owned by queue-managed handler execution. */
   private managedRuns: Set<ManagedRun> = new Set()
+  /** Backend claims whose reply has not been handled yet. */
+  private claimsInFlight: Set<Promise<void>> = new Set()
+  /** Shutdown releases that have not settled yet. */
+  private releasesInFlight: Set<Promise<void>> = new Set()
   /** Metrics sink, if configured. */
   private onJobEvent?: JobEventSink
   /** Reaper visibility timeout this queue is operated with (§7.1). */
@@ -228,11 +232,16 @@ export class JobQueue {
   ): Promise<JobHandle<T> | null> {
     assertValidLatestCoalescing(options)
     this.assertRunAdmission()
-    const handle = await this.backend.claimOrEnqueue(type, data, options)
-    if (handle && !this.runAdmissionOpen()) {
-      await this.rejectClaimAfterShutdown(handle)
+    const claimHandled = this.holdForClaim()
+    try {
+      const handle = await this.backend.claimOrEnqueue(type, data, options)
+      if (handle && !this.runAdmissionOpen()) {
+        await this.rejectClaimAfterShutdown(handle)
+      }
+      return handle
+    } finally {
+      claimHandled()
     }
-    return handle
   }
 
   /**
@@ -364,6 +373,7 @@ export class JobQueue {
 
     // Reserve the slot now, before any await, so concurrent callers see it.
     state.activeCount++
+    const claimHandled = this.holdForClaim()
     try {
       const job = await this.backend.claimNext(state.type)
       // The backend answered, so the failure streak is over.
@@ -373,7 +383,8 @@ export class JobQueue {
         return false
       }
       // Reset backoff on successful claim. processJob's finally releases the
-      // slot we reserved above.
+      // slot we reserved above. It runs before claimHandled(): shutdown must
+      // always see either the claim or the run.
       state.backoffMs = 0
       void this.processJob(state, job)
       return true
@@ -393,6 +404,8 @@ export class JobQueue {
         Math.max(MIN_BACKOFF_MS, state.backoffMs * 2 || MIN_BACKOFF_MS),
       )
       return false
+    } finally {
+      claimHandled()
     }
   }
 
@@ -713,8 +726,10 @@ export class JobQueue {
 
   /**
    * Stop claims immediately, allow a grace period, then cancel and release any
-   * remaining managed claims. Release writes get a separate fixed one-second
-   * bound so a broken backend cannot hang process shutdown.
+   * remaining managed claims. The grace period also covers claims already sent
+   * to the backend: a job they return is released. Release writes get a
+   * separate fixed one-second bound so a broken backend cannot hang process
+   * shutdown.
    */
   async shutdown(timeoutMs = 30000): Promise<void> {
     this.isShuttingDown = true
@@ -730,42 +745,58 @@ export class JobQueue {
     }
     this.cancelPendingSleeps()
 
-    const active = [...this.managedRuns]
-    if (active.length > 0) {
-      const graceMs =
-        Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
-      await this.waitWithin(
-        Promise.all(active.map((run) => run.settled)).then(() => undefined),
-        graceMs,
-      )
-    }
+    const graceMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
+    await this.waitWithin(this.workSettled(), graceMs)
 
     const remaining = [...this.managedRuns]
-    if (remaining.length > 0) {
-      for (const run of remaining) {
-        run.stopHeartbeat()
-        if (!run.controller.signal.aborted) {
-          run.controller.abort(new Error('job queue shutdown'))
-        }
+    for (const run of remaining) {
+      run.stopHeartbeat()
+      if (!run.controller.signal.aborted) {
+        run.controller.abort(new Error('job queue shutdown'))
       }
-
-      const releases = remaining.map(async (run) => {
-        try {
-          await this.releaseForShutdown(run.handle)
-        } catch (err) {
-          this.log.warn(
-            { err, jobId: run.handle.id },
-            'failed to release job during shutdown',
-          )
-        }
+    }
+    for (const run of remaining) {
+      this.releaseForShutdown(run.handle).catch((err: unknown) => {
+        this.log.warn(
+          { err, jobId: run.handle.id },
+          'failed to release job during shutdown',
+        )
       })
+    }
+    // Includes the release of a claim that landed as the grace period ended.
+    if (this.releasesInFlight.size > 0) {
       await this.waitWithin(
-        Promise.allSettled(releases).then(() => undefined),
+        Promise.all(this.releasesInFlight).then(() => undefined),
         SHUTDOWN_RELEASE_WAIT_MS,
       )
     }
 
     await this.backend.shutdown(timeoutMs)
+  }
+
+  /**
+   * Resolve once no claim, managed run or release is in flight. Each one can
+   * start the next (a claim lands, so its release begins), so look again after
+   * every wait.
+   */
+  private async workSettled(): Promise<void> {
+    for (;;) {
+      const work = [
+        ...this.claimsInFlight,
+        ...this.releasesInFlight,
+        ...[...this.managedRuns].map((run) => run.settled),
+      ]
+      if (work.length === 0) return
+      await Promise.all(work)
+    }
+  }
+
+  /**
+   * Make shutdown wait for a backend claim. Call the returned function once the
+   * reply is handled: after any run or release it leads to has begun.
+   */
+  private holdForClaim(): () => void {
+    return holdIn(this.claimsInFlight)
   }
 
   private acquireInlineSlot(state: ProcessorState): Promise<boolean> {
@@ -798,7 +829,19 @@ export class JobQueue {
     for (const waiter of state.inlineSlotWaiters.splice(0)) waiter(false)
   }
 
+  /** Release a claim this queue will not run. {@link shutdown} waits for it. */
   private async releaseForShutdown(handle: JobHandle<unknown>): Promise<void> {
+    const settled = holdIn(this.releasesInFlight)
+    try {
+      await this.writeShutdownRelease(handle)
+    } finally {
+      settled()
+    }
+  }
+
+  private async writeShutdownRelease(
+    handle: JobHandle<unknown>,
+  ): Promise<void> {
     // Same bound as the shutdown release wait: a retry never outlives it.
     const deadline = Date.now() + SHUTDOWN_RELEASE_WAIT_MS
     const result = await this.retryLifecycleWrite(
@@ -1017,6 +1060,7 @@ export class JobQueue {
       }
 
       let follower: JobHandle<T> | null
+      const claimHandled = this.holdForClaim()
       try {
         follower = await this.backend.claimNextByKey<T>(
           current.type,
@@ -1025,6 +1069,9 @@ export class JobQueue {
       } catch (err) {
         if (preservedError) throw preservedError.value
         throw err
+      } finally {
+        // No await from here to executeManaged, so shutdown sees no gap.
+        claimHandled()
       }
       if (!follower) break
       current = follower
@@ -1379,6 +1426,19 @@ export class JobQueue {
       entry.resolve()
     }
     this.pendingSleeps.clear()
+  }
+}
+
+/** Put a promise in `set` until the returned function is called. */
+function holdIn(set: Set<Promise<void>>): () => void {
+  let resolve!: () => void
+  const held = new Promise<void>((done) => {
+    resolve = done
+  })
+  set.add(held)
+  return () => {
+    set.delete(held)
+    resolve()
   }
 }
 
