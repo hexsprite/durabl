@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { Collection, Db } from 'mongodb'
 
@@ -254,5 +254,57 @@ describe('MongoJobQueue change streams', () => {
         /* ignore */
       })
     }
+  })
+
+  // du-2jj: a second startup() replaced the watcher without stopping it, so
+  // the first stream still delivered events after shutdown().
+  it.each(['sequential', 'concurrent'] as const)(
+    '%s startup() calls share one stream, and none survives shutdown()',
+    async (order) => {
+      if (!isReplicaSet) return
+
+      const shared = new MongoJobQueue({
+        db,
+        collectionName: collection.collectionName,
+        useChangeStreams: true,
+      })
+      const watch = vi.spyOn(shared.getCollection(), 'watch')
+      const events: string[] = []
+      shared.onJobAvailable((type) => events.push(type))
+      if (order === 'sequential') {
+        await shared.startup()
+        await shared.startup()
+      } else {
+        await Promise.all([shared.startup(), shared.startup()])
+      }
+      await waitForStreamReady(shared)
+      expect(events).toContain('__stream_probe__')
+
+      await shared.shutdown()
+      events.length = 0
+      // `backend` watches the same collection, so its event proves delivery.
+      const delivered = new Promise<void>((resolve) => {
+        backend.onJobAvailable((type) => {
+          if (type === 'after-shutdown') resolve()
+        })
+      })
+      await shared.enqueue('after-shutdown', {})
+      await delivered
+      await new Promise((resolve) => setTimeout(resolve, 250))
+
+      expect(events).toEqual([])
+      expect(watch).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it('startup() after shutdown() still serves jobs and opens no stream', async () => {
+    if (!isReplicaSet) return
+
+    await backend.shutdown()
+    await backend.startup()
+
+    const id = await backend.enqueue('restarted', {})
+    expect((await backend.claimNext('restarted'))?.id).toBe(id)
+    expect(backend.isChangeStreamsActive()).toBe(false)
   })
 })

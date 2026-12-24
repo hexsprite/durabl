@@ -41,6 +41,7 @@ called out under **BREAKING** below.
 - `DummyBackend` and `ImmediateBackend` copy job payloads, so a later change by the producer or the handler no longer alters the stored job. Tests that shared a payload object with a handler must assert another way. Class instances and functions inside a payload are still shared.
 - `DummyBackend` and `ImmediateBackend` now leave the same fields as Mongo after each transition. Retries carry the last `failReason`, completed jobs keep no failure fields, `retry()` clears the old claim, jobs with no attempts left say why they failed, and superseded jobs use Mongo's reason text. `DummyBackend.findOne()` also returns `completedAt` and the failure fields.
 - The Mongo reaper no longer stops at a job whose recovery write is rejected. It logs the job id and recovers the rest. A sweep still throws if every write is rejected or the connection is lost.
+- Calling `startup()` more than once on one `MongoJobQueue` opens a single change stream, and `shutdown()` closes it.
 
 ## [0.6.2] - 2026-11-17
 
