@@ -16,7 +16,7 @@ import type { Collection, Db } from 'mongodb'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 
 import { MongoJobQueue } from '../src/backends/MongoJobQueue'
-import type { DedupeScope, JobDoc } from '../src/types'
+import { DedupeScopeConflictError, type DedupeScope, type JobDoc } from '../src/types'
 
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 import {
@@ -28,8 +28,12 @@ import {
 import { checkInvariants, checkNoLostJobs, type ModelJob } from './model/queueModel'
 import { toModelJob } from './model/scenario'
 
-/** Fixed seed set: deterministic, and finishes fast enough for every PR. */
-const SEEDS = (process.env.CHAOS_SEEDS ?? '1,7,13,42,99')
+/**
+ * Fixed seed set: deterministic, and finishes fast enough for every PR. Seed 47
+ * is the one that sends a stale write to a job another claim holds.
+ */
+const DEFAULT_SEEDS = '1,7,13,42,47,99'
+const SEEDS = (process.env.CHAOS_SEEDS ?? DEFAULT_SEEDS)
   .split(',')
   .map((s) => Number(s.trim()))
   .filter((n) => Number.isFinite(n))
@@ -64,6 +68,8 @@ function observe(real: MongoJobQueue, collection: Collection<JobDoc>) {
   // Judge from the stored document, not the answer: a repeated write may get
   // the first answer back without writing anything.
   const violations: string[] = []
+  /** Stale-token writes that met an active job: what the lease fence is for. */
+  const stale = { atReclaimed: 0 }
   const counted = async <T>(
     name: 'complete' | 'fail',
     jobId: string,
@@ -72,6 +78,7 @@ function observe(real: MongoJobQueue, collection: Collection<JobDoc>) {
   ): Promise<T> => {
     const read = () => collection.findOne({ _id: jobId })
     const before = await read()
+    if (before?.status === 'active' && before.claimToken !== token) stale.atReclaimed++
     const result = await write()
     const after = await read()
     const stamp = (doc: JobDoc | null) =>
@@ -95,7 +102,7 @@ function observe(real: MongoJobQueue, collection: Collection<JobDoc>) {
   real.fail = (jobId, reason, token) =>
     counted('fail', jobId, token, () => fail(jobId, reason, token))
 
-  return { enqueued, terminalWrites, violations }
+  return { enqueued, terminalWrites, violations, stale }
 }
 
 /**
@@ -109,6 +116,7 @@ async function chaosRun(
   violations: string[]
   jobs: ModelJob[]
   injected: InjectedFault[]
+  staleAtReclaimed: number
   collection: Collection<JobDoc>
 }> {
   const real = new MongoJobQueue({
@@ -181,9 +189,13 @@ async function chaosRun(
         // Reaper sweep with a zero window so every active lease looks expired.
         await real.recoverStuckJobs(0)
       }
-    } catch {
-      // Injected faults surface as throws by design; the caller's job is to
-      // stay consistent, which the checks below verify.
+    } catch (err) {
+      // Injected faults surface as throws by design, and mixing scopes on a key
+      // is a documented caller error. Anything else is the queue's own.
+      const expected =
+        err instanceof DedupeScopeConflictError ||
+        (err instanceof Error && err.message.startsWith('injected fault'))
+      if (!expected) violations.push(`step ${step} threw: ${String(err)}`)
     }
   }
 
@@ -205,7 +217,7 @@ async function chaosRun(
   await real.shutdown()
   violations.push(...seen.violations)
   violations.push(...checkNoLostJobs(jobs, seen.enqueued.size), ...checkInvariants(jobs))
-  return { violations, jobs, injected, collection }
+  return { violations, jobs, injected, staleAtReclaimed: seen.stale.atReclaimed, collection }
 }
 
 describe('claim/lease invariants survive fault injection', () => {
@@ -236,21 +248,26 @@ describe('claim/lease invariants survive fault injection', () => {
     })
   }
 
-  it('faults appendStep every way, and no dedupeKey ever holds two active jobs', async () => {
+  it('reaches what it checks, and no dedupeKey ever holds two active jobs', async () => {
     const kinds = new Set<string>()
+    let staleAtReclaimed = 0
     for (const seed of SEEDS) {
       const run = await chaosRun(db, seed)
+      staleAtReclaimed += run.staleAtReclaimed
       run.injected.filter((f) => f.method === 'appendStep').forEach((f) => kinds.add(f.kind))
       const active = run.jobs.filter((j) => j.status === 'active')
       const slots = active
         .filter((j) => j.dedupeKey)
         .map((j) => j.dedupeKey)
-      expect(new Set(slots).size).toBe(slots.length)
+      expect(new Set(slots).size, `seed ${seed}`).toBe(slots.length)
       await run.collection.drop().catch(() => {
         /* already gone */
       })
     }
-    // Without this the appendStep checks could pass by never faulting it.
+    // Without these the appendStep and lease-fence checks could pass by never
+    // running. They describe the default seeds, not any one replayed seed.
+    if (process.env.CHAOS_SEEDS !== undefined) return
+    expect(staleAtReclaimed).toBeGreaterThan(0)
     expect([...kinds].sort()).toEqual(['delay', 'drop', 'duplicate', 'throw'])
   })
 

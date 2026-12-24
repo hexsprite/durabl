@@ -21,10 +21,18 @@ import {
 export const TYPES = ['alpha', 'beta']
 export const KEYS = ['k1', 'k2', 'k3']
 
+/**
+ * The property suite's defaults. The mutant tests use the same ones, so they
+ * fail if the generator stops reaching what they break.
+ */
+export const DEFAULT_RUNS = 200
+export const DEFAULT_SEED = 20260808
+
 const specArb = fc.record({
   type: fc.constantFrom(...TYPES),
   dedupeKey: fc.option(fc.constantFrom(...KEYS), { nil: undefined }),
-  dedupeScope: fc.constantFrom<DedupeScope>('pending', 'pending+active'),
+  // Mostly 'pending': only that scope queues a follower behind a held key.
+  dedupeScope: fc.constantFrom<DedupeScope>('pending', 'pending', 'pending', 'pending+active'),
   priority: fc.integer({ min: 0, max: 3 }),
   delayMs: fc.constantFrom(0, 0, 0, NEVER_DUE_MS),
   maxAttempts: fc.integer({ min: 1, max: 3 }),
@@ -104,6 +112,7 @@ export function toModelJob(doc: {
     runAtMs: doc.runAt ? doc.runAt.getTime() : 0,
     executions: doc.attempt,
     terminalWrites: 0,
+    raw: JSON.stringify(doc),
   }
 }
 
@@ -119,6 +128,14 @@ interface EndedClaim extends Claim {
 }
 
 const TERMINAL: string[] = ['completed', 'failed', 'superseded']
+
+export interface ScenarioOptions {
+  /**
+   * `true` for MongoJobQueue: a repeated write gets its first answer back.
+   * `false` for the in-memory backends: it gets the miss (du-88w).
+   */
+  keepsReceipts: boolean
+}
 
 /** Compare what the backend stores with what the model says it must store. */
 function compare(stored: ModelJob[], model: ReferenceQueue): string[] {
@@ -154,6 +171,7 @@ export interface Scenario {
 export function createScenario(
   backend: IJobQueueBackend,
   readAll: () => Promise<ModelJob[]>,
+  { keepsReceipts }: ScenarioOptions,
 ): Scenario {
   const model = new ReferenceQueue()
   /** Claims the scenario holds, and claims it has already ended. */
@@ -193,6 +211,10 @@ export function createScenario(
           // Mixing scopes on one live key is a documented caller error.
           if (err instanceof DedupeScopeConflictError && want === 'scope-conflict') return
           throw err
+        }
+        if (want === 'scope-conflict') {
+          violations.push(`enqueue returned ${id} instead of throwing a scope conflict`)
+          return
         }
         expectEqual('enqueue admitted', id !== null, want === 'accept')
         if (id !== null && want === 'accept') model.add(id, op.spec)
@@ -249,21 +271,22 @@ export function createScenario(
       case 'replay': {
         const claim = ended[op.slot % ended.length]
         if (!claim) return
+        const stored = async () => (await readAll()).find((j) => j.id === claim.id)?.raw
+        const before = await stored()
+        // Let the clock move, so a second write cannot re-stamp the same time.
+        await new Promise((r) => setTimeout(r, 2))
         const { status } =
           op.write === 'complete'
             ? await backend.complete(claim.id, claim.token)
             : await backend.fail(claim.id, 'replayed failure', claim.token)
-        // A repeat of the same write may return the first answer (Mongo keeps
-        // a receipt for a lost acknowledgement) or report the miss. Neither is
-        // a second write, and `compare` checks that nothing changed.
-        if (op.write === claim.write && status === claim.answer) return
-        const terminal = TERMINAL.includes(model.jobs.get(claim.id)!.status)
-        expectEqual(
-          `replayed ${op.write}(${claim.id})`,
-          status,
-          terminal ? 'already-terminal' : 'lease-lost',
-        )
-        countTerminal(claim.id, status)
+        const miss = TERMINAL.includes(model.jobs.get(claim.id)!.status)
+          ? 'already-terminal'
+          : 'lease-lost'
+        const receipt = keepsReceipts && op.write === claim.write
+        expectEqual(`replayed ${op.write}(${claim.id})`, status, receipt ? claim.answer : miss)
+        if ((await stored()) !== before) {
+          violations.push(`replayed ${op.write}(${claim.id}) changed the stored job`)
+        }
         return
       }
     }
@@ -292,7 +315,8 @@ export async function runScenario(
   backend: IJobQueueBackend,
   steps: Iterable<fc.AsyncCommand<object, Scenario>>,
   readAll: () => Promise<ModelJob[]>,
+  options: ScenarioOptions,
 ): Promise<void> {
-  const real = createScenario(backend, readAll)
+  const real = createScenario(backend, readAll, options)
   await fc.asyncModelRun(() => ({ model: {}, real }), steps)
 }

@@ -30,16 +30,24 @@ import type { JobDoc } from '../src/types'
 
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 import { activeKeys, checkInvariants, type ModelJob } from './model/queueModel'
-import { KEYS, runScenario, scenarioArb, TYPES, toModelJob } from './model/scenario'
+import {
+  DEFAULT_RUNS,
+  DEFAULT_SEED,
+  KEYS,
+  runScenario,
+  scenarioArb,
+  TYPES,
+  toModelJob,
+} from './model/scenario'
 
-const RUNS = Number(process.env.CHAOS_RUNS ?? 40)
+const RUNS = Number(process.env.CHAOS_RUNS ?? DEFAULT_RUNS)
 /**
  * Fixed seed so a failure is replayable and CI cannot go intermittently red for
  * reasons nobody can reproduce. Without it fast-check picks a new seed per run,
  * which turns a genuine finding into "flaky test" and gets the suite ignored.
  * Override with CHAOS_SEED to explore beyond this slice.
  */
-const SEED = Number(process.env.CHAOS_SEED ?? 20260808)
+const SEED = Number(process.env.CHAOS_SEED ?? DEFAULT_SEED)
 const PATH = process.env.CHAOS_PATH
 const scenarios = scenarioArb(process.env.CHAOS_REPLAY_PATH)
 const FC_PARAMS = { numRuns: RUNS, seed: SEED, ...(PATH ? { path: PATH } : {}) }
@@ -77,7 +85,7 @@ describe('claim/dedupe invariants hold over generated scenarios', () => {
       await fc.assert(
         fc.asyncProperty(scenarios, async (steps) => {
           await backend.resetStorage()
-          await runScenario(backend, steps, readAll)
+          await runScenario(backend, steps, readAll, { keepsReceipts: true })
         }),
         FC_PARAMS,
       )
@@ -92,7 +100,7 @@ describe('claim/dedupe invariants hold over generated scenarios', () => {
         const backend = new DummyBackend()
         const readAll = async (): Promise<ModelJob[]> =>
           [...TYPES.flatMap((t) => backend.getJobsByType(t))].map(toModelJob)
-        await runScenario(backend, steps, readAll)
+        await runScenario(backend, steps, readAll, { keepsReceipts: false })
       }),
       FC_PARAMS,
     )
@@ -168,5 +176,5 @@ describe('claimable work is never withheld (the du-pz9 property)', () => {
       ),
       { numRuns: 10, seed: SEED },
     )
-  })
+  }, 120_000)
 })
