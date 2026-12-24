@@ -132,7 +132,7 @@ If host clocks may differ by more than about 2/3 of `visibilityTimeoutMs`, opt i
 new MongoJobQueue({ db, clock: 'server' })
 ```
 
-With `clock: 'server'`, each host measures its offset from the Mongo server with a `hello` command in `startup()`, and again every five minutes.
+With `clock: 'server'`, each host measures its offset from the Mongo server with a `hello` command in `startup()` or before its first claim, and again every five minutes.
 So a worker whose clock runs behind the reaper's does not look stale while it heartbeats, and a delayed job runs on time whichever host enqueued it.
 If a measurement fails, the queue logs a warning and keeps the last offset. Before the first measurement, the offset is zero.
 The local lease deadline that aborts `ctx.signal` uses only the worker's own clock, so clock skew does not move it either.

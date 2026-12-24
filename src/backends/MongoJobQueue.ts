@@ -234,8 +234,9 @@ export class MongoJobQueue implements IJobQueueBackend {
   }
 
   async startup(): Promise<void> {
-    // 'server' mode: measure the offset before any lease or schedule write.
-    // Until then (or if it fails) the offset is zero: the local clock.
+    // 'server' mode: measure the offset before any schedule write. Until then
+    // (or if it fails) the offset is zero: the local clock. Claims can come
+    // before startup(), so they wait for a measurement themselves.
     // 'local' mode: this is a no-op.
     await this.clock.start()
     if (this.shuttingDown) this.clock.stop()
@@ -373,6 +374,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     options: EnqueueOptions = {},
   ): Promise<JobHandle<T> | null> {
     assertValidLatestCoalescing(options)
+    await this.clock.measured()
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
     const dedupeScope: DedupeScope = options.dedupeScope ?? 'pending+active'
@@ -502,6 +504,7 @@ export class MongoJobQueue implements IJobQueueBackend {
   }
 
   async claimNext<T>(type: string): Promise<Job<T> | null> {
+    await this.clock.measured()
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
     const due: Filter<JobDoc> = { type, status: 'pending', runAt: { $lte: now } }
@@ -605,6 +608,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     type: string,
     dedupeKey: string,
   ): Promise<JobHandle<T> | null> {
+    await this.clock.measured()
     const claimLocalMs = this.clock.localMs()
     const now = this.clock.fromLocal(claimLocalMs)
     // Each spent job takes one pass. The loop is bounded like `claimNext`.

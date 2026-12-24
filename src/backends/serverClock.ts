@@ -37,6 +37,8 @@ export interface ServerClockOptions {
 export class ServerClock {
   private offset = 0
   private timer: ReturnType<typeof setInterval> | null = null
+  private hasMeasured = false
+  private measuring: Promise<void> | null = null
   private readonly hello: () => Promise<HelloReply>
   private readonly logger: Logger
   private readonly localNow: () => number
@@ -103,6 +105,21 @@ export class ServerClock {
       return
     }
     this.offset = reply.localTime.getTime() - (sentAt + receivedAt) / 2
+    this.hasMeasured = true
+  }
+
+  /**
+   * Wait for a first measurement, and make it if nobody has. A claim needs
+   * this: it can run before `start()`, and a lease stamped with the raw host
+   * clock can look stale to every other host. If the measurement fails, the
+   * local clock stays in force and the next caller tries again.
+   */
+  async measured(): Promise<void> {
+    if (!this.measure || this.hasMeasured) return
+    this.measuring ??= this.refresh().finally(() => {
+      this.measuring = null
+    })
+    await this.measuring
   }
 
   /** Measure now, then again on a timer that does not hold the process open. */

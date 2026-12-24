@@ -194,4 +194,63 @@ describe('MongoJobQueue under clock skew', () => {
       }
     },
   )
+
+  describe('claims before startup()', () => {
+    /** A backend on a skewed host that has not run startup() yet. */
+    function unstarted(skewMs: number, useChangeStreams = false): MongoJobQueue {
+      setClockSkew(skewMs)
+      const backend = new MongoJobQueue({
+        db,
+        collectionName,
+        logger: silentLogger,
+        clock: 'server',
+        useChangeStreams,
+      })
+      started.push(backend)
+      return backend
+    }
+
+    // Symptom: the claim stamped the lease with the raw host clock. A reaper
+    // on another host saw a stale lease, and two handlers ran one job at once.
+    it.each<[string, (backend: MongoJobQueue) => Promise<unknown>]>([
+      ['claimNext', (backend) => backend.claimNext('t')],
+      ['claimNextByKey', (backend) => backend.claimNextByKey('t', 'k')],
+      [
+        'claimOrEnqueue',
+        (backend) => backend.claimOrEnqueue('t', {}, { dedupeKey: 'free' }),
+      ],
+    ])('%s stamps the lease with server time', async (_label, claim) => {
+      const producer = await host(0)
+      await producer.enqueue('t', {}, { dedupeKey: 'k' })
+      // Due long ago, so a host that runs behind sees it as due too.
+      await producer
+        .getCollection()
+        .updateMany({}, { $set: { runAt: new Date(realNow() - 2 * FIVE_MIN) } })
+
+      expect(await claim(unstarted(-FIVE_MIN))).not.toBeNull()
+
+      const active = await producer.getCollection().findOne({ status: 'active' })
+      const leaseAgeMs = realNow() - active!.claimedAt!.getTime()
+      expect(Math.abs(leaseAgeMs)).toBeLessThan(visibilityTimeoutMs)
+    })
+
+    it('does not run a delayed job early when process() comes before startup()', async () => {
+      const producer = await host(0)
+      await producer.enqueue('t', {}, { delay: 3 * 60_000 })
+
+      const backend = unstarted(FIVE_MIN, true)
+      const queue = new JobQueue(backend, silentLogger)
+      let runs = 0
+      queue.process('t', async () => {
+        runs++
+      })
+      await queue.startup()
+      // shutdown() waits for the first claim to settle.
+      await queue.shutdown(5000)
+
+      expect(runs).toBe(0)
+      const job = await producer.getCollection().findOne({})
+      expect(job).toMatchObject({ status: 'pending', attempt: 0 })
+    })
+  })
 })

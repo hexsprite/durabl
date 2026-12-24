@@ -82,4 +82,33 @@ describe('ServerClock', () => {
     expect(hello).toHaveBeenCalledTimes(3)
     expect(vi.getTimerCount()).toBe(0)
   })
+
+  it('measures once for all callers that need a first measurement', async () => {
+    const hello = vi.fn(async () => ({ localTime: new Date(6000) }))
+    const clock = new ServerClock({
+      hello,
+      logger: silentLogger,
+      localNow: () => 1000,
+    })
+    await Promise.all([clock.measured(), clock.measured()])
+    await clock.measured()
+    expect(clock.offsetMs).toBe(5000)
+    expect(hello).toHaveBeenCalledTimes(1)
+  })
+
+  it('tries again for the next caller when the first measurement fails', async () => {
+    const hello = vi
+      .fn<() => Promise<HelloReply>>()
+      .mockRejectedValueOnce(new Error('network down'))
+      .mockResolvedValue({ localTime: new Date(6000) })
+    const clock = new ServerClock({
+      hello,
+      logger: silentLogger,
+      localNow: () => 1000,
+    })
+    await clock.measured()
+    expect(clock.offsetMs).toBe(0)
+    await clock.measured()
+    expect(clock.offsetMs).toBe(5000)
+  })
 })
