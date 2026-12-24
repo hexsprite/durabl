@@ -195,8 +195,10 @@ if (handle) {
 ```
 
 The active payload never changes. If a pending follower exists, `coalesce: 'latest'` replaces its payload.
+The replaced payload is gone. If versions 2, 3 and 4 arrive while version 1 runs, only version 4 runs next. Versions 2 and 3 never run, and Durabl writes no log line and emits no event for them.
+Only the payload is replaced. The follower keeps the priority, delay and retry options of the request that created it.
 Without `coalesce`, the pending follower keeps the first payload. This is the legacy behavior.
-Use latest coalescing only for replaceable workloads.
+Use latest coalescing only when the newest payload makes the older ones useless, such as "recompute this user's schedule". Do not use it for payloads that each carry their own work.
 
 After a successful return, `runClaimed` claims pending jobs with the same type and dedupe key.
 If a handler fails but a pending follower already covers its work, Durabl marks the old job `superseded`, runs the follower, then throws the original handler error.
@@ -417,12 +419,55 @@ Handlers receive a plain `Job` and a `JobContext`. They never receive lifecycle 
 `JobHandle` is a low-level migration and backend integration API.
 Pass a direct handle to `runClaimed` for normal application work.
 
+### Lifecycle results and terminal receipts
+
+You need this section only if you call `JobHandle` methods yourself. For managed runs, the queue handles these results.
+
+A terminal write can succeed in Mongo while its reply is lost.
+So `MongoJobQueue` stores a **terminal receipt** in the same write: the result, filed under the claim token and the operation.
+If you repeat the same call on the same handle, you get the first result back, not a false `lease-lost` or `already-terminal`.
+Receipts live on the job document. They survive later claims, and they go when the job is deleted.
+The in-memory backends keep no receipts, so a repeated `complete()` there returns `already-terminal`.
+
+`complete()`, `fail()`, `failFatal()` and `release()` are the terminal writes.
+If one throws, repeat it. If it returns, the answer is final:
+
+- **`already-terminal`**: the job is already finished. `terminalStatus` says how. Do nothing more.
+- **`lease-lost`**: this claim no longer owns the job. The job is live, and another worker may be running it. Stop your side effects. Do not retry the write, and do not enqueue the job again.
+- **`not-found`**: the job document is gone. Retention deletes only terminal jobs, so either the job finished and expired, or something cleared the collection. Stop and log it. There is nothing left to update.
+
+`heartbeat()` is different. It returns `applied` or `lease-lost`, and it does not say why the lease is gone.
+There, `lease-lost` also covers a job that is finished, failed or deleted. Stop your side effects, then read the job if you need to know what happened to it.
+
+In a managed run, the first check that finds the problem decides the event:
+
+- If a heartbeat finds that the claim no longer holds the job, for any reason, the queue aborts `ctx.signal` and emits `lease-lost`. The same happens if no heartbeat is confirmed for a full `visibilityTimeoutMs`, if a terminal write returns `lease-lost`, or if an orchestration step finds the claim gone when it saves its result.
+- If a terminal write returns `already-terminal` or `not-found`, that result emits no event.
+
+Do not use `lease-lost` events as an exact count of lost runs. A run can end with no event, and a run whose terminal write outlasts its lease can emit `lease-lost` twice.
+
 ### Outstanding state
 
 `hasOutstanding(type, dedupeKey)` reports whether a matching job is pending or active.
 The result is advisory because another process can change the state immediately.
 Use it for health checks, status displays, and diagnostics.
 Do not use it for check-then-enqueue coordination. Dedupe writes provide that guarantee.
+
+### Injected queue or global helpers
+
+The examples above build a `JobQueue` and pass it to the code that needs it.
+The global helpers keep one backend and its options in module state, for code that cannot receive a queue.
+
+| | Injected `new JobQueue(backend)` | Global helpers |
+| --- | --- | --- |
+| Which queue you get | The one you pass | `getDefaultQueue()`: one shared queue. `createJobQueue()`: a **new** one on each call. |
+| Options | Set in the constructor | Captured by `setGlobalBackend`. `createJobQueue` can override them. |
+| In tests | Pass a queue with a test backend | Wrap the test in `withGlobalQueue` |
+
+Processors, the reaper, signal handlers and the shutdown drain belong to one `JobQueue` instance, not to the backend.
+If you call `process()` on a queue from `createJobQueue()`, then `getDefaultQueue().installSignalHandlers()` does not drain it. Keep a reference to each queue that runs processors, and shut each one down.
+`shutdown()` also shuts down the backend. With change streams on, that stops push for every queue that shares the backend, so shut those queues down together.
+Calling `setGlobalBackend` again replaces the default queue but does not shut down the old one.
 
 ### Global queue configuration
 
@@ -577,7 +622,7 @@ permanently red, and a metric that is always red is one nobody looks at.
 
 Job-level durability retries a crashed handler **from the top**. For multi-step side-effect flows (billing, provisioning) that's a double-charge waiting to happen. The opt-in `Orchestrator` adds DBOS-style **step-level** durability: completed steps are journaled on the job document and *skipped* on resume, so a crash re-runs only the unfinished tail.
 
-It's a thin layer over `JobQueue` — an orchestrator is just a job type. The atomic-claim primitive is untouched. Requires a journal-capable backend (`MongoJobQueue`, or the in-memory test backends).
+It's a thin layer over `JobQueue` — an orchestrator is just a job type. The atomic-claim primitive is untouched. Requires a journal-capable backend (`MongoJobQueue`, or `DummyBackend` in tests; `ImmediateBackend` is rejected because it runs jobs inline).
 
 ```typescript
 import { Orchestrator, NonRetryable } from 'durabl'
@@ -633,8 +678,8 @@ interface OrchestratorContext {
   now(): number          // frozen at the FIRST attempt's start (not enqueue time); identical on every resume
   uuid(label: string): string  // derived from the journaled seed + label; stable across resume (NOT for secrets)
   log(message: string): void
-  // Escape hatch; auto-heartbeat already runs. 'lease-lost' means another
-  // worker reclaimed the job — the run signal aborts and the next step() throws.
+  // Escape hatch; auto-heartbeat already runs. 'lease-lost' means this claim no
+  // longer holds the job. The run signal aborts and the next step() throws.
   heartbeat(): Promise<'heartbeated' | 'lease-lost'>
   // Run-level abort: fires on lease loss or maxDurationMs breach. step()
   // refuses to start once aborted; thread it into long non-step work.
@@ -646,7 +691,7 @@ Guarantees and limits worth knowing:
 
 - **At-least-once steps, not exactly-once.** A crash in the window between a step fn returning and its journal append committing re-runs that step. Close it on dangerous steps with the provided idempotency key (Stripe et al. dedupe on it) or a `dedupeKey` on enqueue.
 - **Determinism on the control path.** Only `await` `octx.*` (or `Promise.all`/`allSettled` over steps) in the orchestrator body; do live reads / `Date.now()` / randomness *inside* a step. The optional `durabl/eslint` rule enforces this; the divergence detector (a changed step name at a journaled seq → fatal `NondeterminismError`) is the runtime backstop.
-- **Auto-managed lease.** The wrapper heartbeats on a self-scheduling loop sized to the queue's reaper timeout (`visibilityTimeoutMs`, the single source of truth). `stepTimeoutMs` and `maxDurationMs` keep a hung step from heartbeating forever. When a heartbeat comes back `'lease-lost'` (the job was reclaimed) the loop stops and `octx.signal` aborts — the orphaned body throws `LeaseLostError` at its next `step()` boundary instead of firing side effects. The wrapper catches it and yields to the recovered attempt, so a body that catches errors should rethrow it and treat it as a handoff, not a failure.
+- **Auto-managed lease.** `JobQueue` heartbeats an orchestration like any other managed run, by default at a third of the queue's reaper timeout (`visibilityTimeoutMs`, the single source of truth). `stepTimeoutMs` and `maxDurationMs` keep a hung step from heartbeating forever. When a heartbeat comes back `'lease-lost'` (this claim no longer holds the job), or no heartbeat is confirmed for a full `visibilityTimeoutMs`, the queue stops heartbeating and `octx.signal` aborts — the orphaned body throws `LeaseLostError` at its next `step()` boundary instead of firing side effects. The wrapper catches it and the run stops with no terminal write, so a body that catches errors should rethrow it and treat it as a handoff, not a failure.
 - **Timeout overrides stay bounded.** `step(..., { timeoutMs })` requires a positive finite value. Invalid overrides fail terminally with `InvalidStepTimeout`; they cannot silently turn a bounded orchestration into an infinite one.
 - **Journal lives on the job doc**, inside Mongo's 16MB budget. Return ids/refs, not whole payloads; an oversized journal fails with a clear `JournalTooLarge`. Treat journaled results as sensitive (don't journal secrets). `logs[]` shares the document but not the budget — it's bounded to the newest `maxLogEntries` (default 1000, each message clipped at `maxLogMessageBytes`), so log volume can neither trip a spurious `JournalTooLarge` nor grow the document to the point where the write that marks a job failed no longer fits.
 
