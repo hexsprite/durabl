@@ -35,6 +35,9 @@ called out under **BREAKING** below.
 - Orchestration retries preserve step results that contain the internal void marker as ordinary data.
 - Restarting the reaper during a recovery sweep waits for that sweep to finish and uses only the new interval.
 - Mongo now enforces one live dedupe scope per key even when the first producers race. On upgrade, existing conflicting live jobs must finish before the new unique indexes can be built.
+- Mongo jobs with no dedupe key report `dedupeKey` and `dedupeScope` as `undefined`, as the `Job` type says, instead of `null`.
+- `DummyBackend` and `ImmediateBackend` copy job payloads, so a later change by the producer or the handler no longer alters the stored job. Tests that shared a payload object with a handler must assert another way. Class instances and functions inside a payload are still shared.
+- `DummyBackend` and `ImmediateBackend` now leave the same fields as Mongo after each transition. Retries carry the last `failReason`, completed jobs keep no failure fields, `retry()` clears the old claim, jobs with no attempts left say why they failed, and superseded jobs use Mongo's reason text. `DummyBackend.findOne()` also returns `completedAt` and the failure fields.
 
 ## [0.6.2] - 2026-11-17
 

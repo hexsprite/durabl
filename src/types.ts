@@ -412,8 +412,9 @@ export function jobDocToJob<T>(
     attempt: doc.attempt,
     maxAttempts: doc.maxAttempts,
     priority: doc.priority,
-    dedupeKey: doc.dedupeKey,
-    dedupeScope: doc.dedupeScope,
+    // The driver stores an undefined field as null.
+    dedupeKey: doc.dedupeKey ?? undefined,
+    dedupeScope: doc.dedupeScope ?? undefined,
     runAt: doc.runAt,
     createdAt: doc.createdAt,
     claimedAt: doc.claimedAt,
