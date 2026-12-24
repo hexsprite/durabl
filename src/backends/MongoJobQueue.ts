@@ -148,6 +148,20 @@ const RETRY_JOB_PROJECTION = {
   backoffMaxDelay: 1,
 } as const
 
+type RetryJob = Pick<JobDoc, keyof typeof RETRY_JOB_PROJECTION>
+
+/**
+ * Did the server refuse this one write? A lost connection or a primary change
+ * is not about the document, and would fail the next write too.
+ */
+function isRejectedWrite(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name !== 'MongoServerError') return false
+  const { errorLabels } = err as { errorLabels?: unknown }
+  return !(
+    Array.isArray(errorLabels) && errorLabels.includes('RetryableWriteError')
+  )
+}
+
 /**
  * The `dedupeKey` a duplicate-key error was raised on, or `null` if this is not
  * a dedupe-index violation and therefore not ours to swallow.
@@ -1539,6 +1553,10 @@ export class MongoJobQueue implements IJobQueueBackend {
    * predictable; the returned count tells an operator whether it is keeping up
    * (a full batch means there is more waiting).
    *
+   * If Mongo rejects the write for one job, the sweep logs that job's id and
+   * moves on. It throws if every write was rejected, and at once if the
+   * connection fails.
+   *
    * @returns Number of stuck jobs whose recovery write applied.
    */
   async recoverStuckJobs(
@@ -1559,80 +1577,94 @@ export class MongoJobQueue implements IJobQueueBackend {
       .limit(maxPerSweep)
 
     let handled = 0
+    let accepted = 0
+    const rejections: unknown[] = []
     for await (const job of cursor) {
-      const now = this.clock.now()
-      const exhausted = job.attempt >= job.maxAttempts
-      const hasPendingFollower =
-        exhausted &&
-        job.dedupeKey !== undefined &&
-        job.dedupeScope === 'pending' &&
-        (await this.collection.findOne(
-          {
-            dedupeKey: job.dedupeKey,
-            dedupeScope: 'pending',
-            status: 'pending',
-          },
-          { projection: { _id: 1 } },
-        )) !== null
-
-      // Re-assert the lease is still expired at write time. Between the
-      // cursor read and this write a stalled worker can wake and heartbeat;
-      // without this guard the reaper hands its active run to a second
-      // worker even though the first is still running the handler.
-      const stillStalled = {
-        _id: job._id,
-        status: 'active' as const,
-        claimedAt: { $lt: cutoff },
-      }
-
-      if (hasPendingFollower) {
-        const matched = await this.retireCoalesced(
-          stillStalled,
-          'Stalled',
-          now,
+      try {
+        if (await this.recoverStuckJob(job as RetryJob, cutoff)) handled++
+        accepted++
+      } catch (err) {
+        if (!isRejectedWrite(err)) throw err
+        // The oldest lease comes first, so throwing here would stop every
+        // later sweep at this same job.
+        this.logger.error(
+          { err, jobId: job._id },
+          'could not recover a stuck job; continuing with the next one',
         )
-        if (matched === 1) handled++
-        continue
+        rejections.push(err)
       }
+    }
+    if (rejections.length > 0 && accepted === 0) throw rejections[0]
+    return handled
+  }
 
-      let matched: number
-      if (exhausted) {
+  /** Recover one stuck job. Returns `false` if its lease was renewed first. */
+  private async recoverStuckJob(job: RetryJob, cutoff: Date): Promise<boolean> {
+    const now = this.clock.now()
+    const exhausted = job.attempt >= job.maxAttempts
+    const hasPendingFollower =
+      exhausted &&
+      job.dedupeKey !== undefined &&
+      job.dedupeScope === 'pending' &&
+      (await this.collection.findOne(
+        {
+          dedupeKey: job.dedupeKey,
+          dedupeScope: 'pending',
+          status: 'pending',
+        },
+        { projection: { _id: 1 } },
+      )) !== null
+
+    // Re-assert the lease is still expired at write time. Between the
+    // cursor read and this write a stalled worker can wake and heartbeat;
+    // without this guard the reaper hands its active run to a second
+    // worker even though the first is still running the handler.
+    const stillStalled = {
+      _id: job._id,
+      status: 'active' as const,
+      claimedAt: { $lt: cutoff },
+    }
+
+    if (hasPendingFollower) {
+      return (await this.retireCoalesced(stillStalled, 'Stalled', now)) === 1
+    }
+
+    let matched: number
+    if (exhausted) {
+      const res = await this.collection.updateOne(stillStalled, {
+        $set: {
+          status: 'failed' as JobStatus,
+          failReason: 'Stalled — retries exhausted',
+          failureKind: 'stalled',
+          failedAt: now,
+        },
+        ...this.logWrite('Stalled — retries exhausted', now),
+      })
+      matched = res.matchedCount
+    } else {
+      const runAt = new Date(now.getTime() + retryBackoffMs(job.attempt, job))
+      try {
         const res = await this.collection.updateOne(stillStalled, {
-          $set: {
-            status: 'failed' as JobStatus,
-            failReason: 'Stalled — retries exhausted',
-            failureKind: 'stalled',
-            failedAt: now,
-          },
-          ...this.logWrite('Stalled — retries exhausted', now),
+          $set: { status: 'pending' as JobStatus, runAt },
+          ...this.logWrite('Recovered (stalled)', now),
         })
         matched = res.matchedCount
-      } else {
-        const runAt = new Date(now.getTime() + retryBackoffMs(job.attempt, job))
-        try {
-          const res = await this.collection.updateOne(stillStalled, {
-            $set: { status: 'pending' as JobStatus, runAt },
-            ...this.logWrite('Recovered (stalled)', now),
-          })
-          matched = res.matchedCount
-        } catch (err) {
-          if (dedupeKeyFromDuplicateError(err) === null) throw err
-          // Same collision as in `fail()`: a follow-up is already queued under
-          // this dedupe key, so returning this one to `pending` is forbidden and
-          // unnecessary. Retire it so the active slot frees.
-          //
-          // Without this the reaper threw on every sweep for this job, so a
-          // stalled job whose key had a queued follow-up could never be
-          // recovered by anything — it held the key forever.
-          matched = await this.retireCoalesced(stillStalled, 'Stalled', now)
-        }
+      } catch (err) {
+        if (dedupeKeyFromDuplicateError(err) === null) throw err
+        // Same collision as in `fail()`: a follow-up is already queued under
+        // this dedupe key, so returning this one to `pending` is forbidden and
+        // unnecessary. Retire it so the active slot frees.
+        //
+        // Without this the reaper threw on every sweep for this job, so a
+        // stalled job whose key had a queued follow-up could never be
+        // recovered by anything — it held the key forever.
+        matched = await this.retireCoalesced(stillStalled, 'Stalled', now)
       }
-      // matchedCount, not modifiedCount: the write is a no-op only when the
-      // lease was refreshed under us, and that is exactly the case we must
-      // not count as a recovery.
-      if (matched === 1) handled++
     }
-    return handled
+    // matchedCount, not modifiedCount: the write is a no-op only when the
+    // lease was refreshed under us, and that is exactly the case we must
+    // not count as a recovery.
+    return matched === 1
   }
 
   /**
