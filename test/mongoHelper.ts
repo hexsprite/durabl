@@ -12,8 +12,12 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server'
 let replset: MongoMemoryReplSet | null = null
 let client: MongoClient | null = null
 
+let uri = ''
+
 export interface MongoTestHandle {
   db: Db
+  /** For a suite that must own, and close, a client of its own. */
+  uri: string
   /** True when the connected server is a replica set (change streams work). */
   isReplicaSet: boolean
 }
@@ -21,19 +25,21 @@ export interface MongoTestHandle {
 /** Connect once per process. Reused across suites. */
 export async function getMongo(): Promise<MongoTestHandle> {
   if (client) {
-    return { db: client.db('durabl_test'), isReplicaSet: await isReplSet(client) }
+    return { db: client.db('durabl_test'), uri, isReplicaSet: await isReplSet(client) }
   }
 
   const url = process.env.MONGO_URL
   if (url) {
-    client = await MongoClient.connect(url)
+    uri = url
   } else {
     replset = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
-    client = await MongoClient.connect(replset.getUri())
+    uri = replset.getUri()
   }
+  client = await MongoClient.connect(uri)
 
   return {
     db: client.db('durabl_test'),
+    uri,
     isReplicaSet: await isReplSet(client),
   }
 }
