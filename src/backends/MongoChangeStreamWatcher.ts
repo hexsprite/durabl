@@ -4,8 +4,8 @@
  * and notifies listeners with the job type. Used by `MongoJobQueue`.
  *
  * On stream error/unexpected close, reconnects with exponential backoff
- * (1s → 30s). After reconnect, dispatches a catch-up sentinel (`''`) so
- * processors drain jobs that landed during the gap. Backoff resets only
+ * (1s → 30s). Each time a stream opens, dispatches a catch-up sentinel (`''`)
+ * so processors drain jobs that no stream reported. Backoff resets only
  * after a real event, so open-then-fail loops still back off.
  *
  * Requires a Mongo replica set. `start()` probes via `hello` and throws
@@ -41,10 +41,6 @@ export class MongoChangeStreamWatcher {
    * before any future insert so events can't race materialization. */
   private startAtOperationTime?: Timestamp
   private stopped = false
-  /** True once `open()` has succeeded at least once. Lets `open()`
-   * distinguish initial open (no catch-up needed, startup poll covers it)
-   * from reconnect (dispatch catch-up to close the pickup gap). */
-  private hasOpenedOnce = false
 
   constructor(collection: Collection<JobDoc>, db: Db, log: Logger) {
     this.collection = collection
@@ -216,12 +212,11 @@ export class MongoChangeStreamWatcher {
     // toward 30s (no events to reset it); the poll loop backstops pickup so
     // only reconnect latency suffers. Time-based reset if this becomes an issue.
 
-    // After a reconnect (not initial open), fan out a catch-up sentinel so
-    // processors re-poll for jobs that landed during the gap. Initial open
-    // is covered by the startup poll; reconnects otherwise rely on the
-    // safety-net poll. JobQueue treats an empty type as "try all processors".
-    if (this.hasOpenedOnce) this.dispatchCatchUp()
-    else this.hasOpenedOnce = true
+    // The stream reports only what lands after its start point. Fan out a
+    // catch-up sentinel for everything before it: jobs from the gap on a
+    // reconnect, and on the first open, jobs that landed after a processor's
+    // first claim. JobQueue treats an empty type as "fill all processors".
+    this.dispatchCatchUp()
   }
 
   private dispatchCatchUp(): void {
