@@ -5,6 +5,7 @@ import { ImmediateBackend } from '../src/backends/ImmediateBackend'
 import type { IJobQueueBackend } from '../src/backends/IJobQueueBackend'
 import { MongoJobQueue } from '../src/backends/MongoJobQueue'
 import { JobQueue } from '../src/JobQueue'
+import type { JobDoc } from '../src/types'
 
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 import { silentLogger } from './testLogger'
@@ -228,6 +229,15 @@ function outstandingContract(
         )
       }))
 
+    // An empty key holds no dedupe slot, so many live jobs can carry it.
+    it('matches an empty dedupe key by job type', () =>
+      withHarness(makeHarness, async ({ backend, subject }) => {
+        await backend.enqueue('sync-a', {}, { dedupeKey: '' })
+        await backend.enqueue('sync-a', {}, { dedupeKey: '' })
+        await expect(inspect(subject, 'sync-a', '')).resolves.toBe(true)
+        await expect(inspect(subject, 'sync-b', '')).resolves.toBe(false)
+      }))
+
     it('stays true when a retryable failure returns the job to pending', () =>
       withHarness(makeHarness, async ({ backend, subject }) => {
         const handle = await backend.claimOrEnqueue(
@@ -293,6 +303,57 @@ describe('MongoJobQueue.hasOutstanding reaper transitions', () => {
         false,
       )
     } finally {
+      await harness.cleanup()
+    }
+  })
+})
+
+// du-55j: the query read every live job of the type. A first fix still did so
+// after two early calls: Mongo cached a plan on a type index while the queue
+// was nearly empty and kept it as the backlog grew. explain() ignores the plan
+// cache, so this reads the profiler, which records what each call really cost.
+describe('MongoJobQueue.hasOutstanding read cost', () => {
+  it('stays constant when the first calls came before the backlog', async () => {
+    const harness = await makeMongoHarness()
+    const { db } = await getMongo()
+    try {
+      const { backend } = harness
+      const collection = backend.getCollection()
+      await backend.claimOrEnqueue('sync', {}, options('running'))
+      await backend.enqueue('sync', {}, options('waiting'))
+      const template = (await collection.findOne({ dedupeKey: 'waiting' }))!
+
+      async function callEach(times: number): Promise<void> {
+        for (let i = 0; i < times; i++) {
+          expect(await backend.hasOutstanding('sync', 'waiting')).toBe(true)
+          expect(await backend.hasOutstanding('sync', 'running')).toBe(true)
+          expect(await backend.hasOutstanding('sync', 'absent')).toBe(false)
+          expect(await backend.hasOutstanding('other', 'waiting')).toBe(false)
+        }
+      }
+
+      await callEach(3)
+      await collection.insertMany(
+        Array.from({ length: 2_000 }, (_, i): JobDoc => ({
+          ...template,
+          _id: `backlog-${i}`,
+          dedupeKey: `backlog-${i}`,
+          status: i % 2 === 0 ? 'pending' : 'active',
+        })),
+      )
+      await db.command({ profile: 2 })
+      await callEach(5)
+      await db.command({ profile: 0 })
+
+      const reads = await db
+        .collection('system.profile')
+        .find({ ns: collection.namespace, op: 'query' })
+        .toArray()
+      expect(reads).toHaveLength(20)
+      expect(Math.max(...reads.map((r) => r.keysExamined))).toBeLessThanOrEqual(2)
+      expect(Math.max(...reads.map((r) => r.docsExamined))).toBeLessThanOrEqual(2)
+    } finally {
+      await db.command({ profile: 0 })
       await harness.cleanup()
     }
   })

@@ -1409,15 +1409,29 @@ export class MongoJobQueue implements IJobQueueBackend {
   }
 
   async hasOutstanding(type: string, dedupeKey: string): Promise<boolean> {
-    const doc = await this.collection.findOne(
-      {
-        type,
-        dedupeKey,
-        status: { $in: ['pending', 'active'] satisfies JobStatus[] },
-      },
-      { projection: { _id: 1 } },
-    )
-    return doc !== null
+    // An empty key holds no dedupe slot, so only the type can narrow it.
+    if (dedupeKey === '') {
+      const doc = await this.collection.findOne(
+        {
+          type,
+          dedupeKey,
+          status: { $in: ['pending', 'active'] satisfies JobStatus[] },
+        },
+        { projection: { _id: 1 } },
+      )
+      return doc !== null
+    }
+    // One branch per status, so Mongo can use both partial slot indexes. They
+    // allow a key at most two live jobs. `type` stays out of the filter: with
+    // it, Mongo can cache a plan on a type index while the queue is small and
+    // then read the whole backlog on every call.
+    const live = await this.collection
+      .find(
+        { $or: [{ dedupeKey, status: 'pending' }, { dedupeKey, status: 'active' }] },
+        { projection: { type: 1 } },
+      )
+      .toArray()
+    return live.some((job) => job.type === type)
   }
 
   async listFailed(opts: ListFailedOptions = {}): Promise<Job[]> {

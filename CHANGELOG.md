@@ -42,6 +42,7 @@ called out under **BREAKING** below.
 - `DummyBackend` and `ImmediateBackend` now leave the same fields as Mongo after each transition. Retries carry the last `failReason`, completed jobs keep no failure fields, `retry()` clears the old claim, jobs with no attempts left say why they failed, and superseded jobs use Mongo's reason text. `DummyBackend.findOne()` also returns `completedAt` and the failure fields.
 - The Mongo reaper no longer stops at a job whose recovery write is rejected. It logs the job id and recovers the rest. A sweep still throws if every write is rejected or the connection is lost.
 - Calling `startup()` more than once on one `MongoJobQueue` opens a single change stream, and `shutdown()` closes it.
+- Mongo `hasOutstanding()` looks the dedupe key up directly, so its cost does not grow with the backlog. Before, it read every pending and active job of the type. An empty dedupe key has no such lookup and still reads the jobs of the type.
 
 ## [0.6.2] - 2026-11-17
 
