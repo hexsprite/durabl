@@ -12,7 +12,7 @@ import { DummyBackend } from '../src/backends/DummyBackend'
 import { ImmediateBackend } from '../src/backends/ImmediateBackend'
 import type { IJobQueueBackend } from '../src/backends/IJobQueueBackend'
 import { MongoJobQueue } from '../src/backends/MongoJobQueue'
-import type { EnqueueOptions, Job, StepRecord } from '../src/types'
+import type { EnqueueOptions, Job, JobStatus, StepRecord } from '../src/types'
 
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 
@@ -21,7 +21,24 @@ interface BackendFixture {
   inline: boolean
   mongoIdField: boolean
   make(): Promise<IJobQueueBackend>
+  /** The stored claim token. No read API exposes it, by design. */
+  storedToken(backend: IJobQueueBackend, id: string): Promise<unknown>
+  /** Hand-edit a stored job, as an operator could in the database. */
+  editMaxAttempts(
+    backend: IJobQueueBackend,
+    id: string,
+    maxAttempts: number,
+  ): Promise<void>
   dispose(backend: IJobQueueBackend): Promise<void>
+}
+
+function immediateJob(backend: IJobQueueBackend, id: string): Job {
+  const { jobs } = backend as unknown as { jobs: Map<string, Job> }
+  return jobs.get(id)!
+}
+
+function dummyJob(backend: IJobQueueBackend, id: string) {
+  return (backend as DummyBackend).jobs.find((job) => job.id === id)!
 }
 
 const fixtures: BackendFixture[] = [
@@ -30,6 +47,10 @@ const fixtures: BackendFixture[] = [
     inline: false,
     mongoIdField: false,
     make: async () => new DummyBackend(),
+    storedToken: async (backend, id) => dummyJob(backend, id).claimToken,
+    editMaxAttempts: async (backend, id, maxAttempts) => {
+      dummyJob(backend, id).maxAttempts = maxAttempts
+    },
     dispose: async (backend) => {
       await backend.resetStorage()
       await backend.shutdown()
@@ -40,6 +61,10 @@ const fixtures: BackendFixture[] = [
     inline: true,
     mongoIdField: false,
     make: async () => new ImmediateBackend(),
+    storedToken: async (backend, id) => immediateJob(backend, id).claimToken,
+    editMaxAttempts: async (backend, id, maxAttempts) => {
+      immediateJob(backend, id).maxAttempts = maxAttempts
+    },
     dispose: async (backend) => {
       await backend.resetStorage()
       await backend.shutdown()
@@ -57,6 +82,14 @@ const fixtures: BackendFixture[] = [
       })
       await backend.startup()
       return backend
+    },
+    storedToken: async (backend, id) =>
+      (await (backend as MongoJobQueue).getCollection().findOne({ _id: id }))
+        ?.claimToken,
+    editMaxAttempts: async (backend, id, maxAttempts) => {
+      await (backend as MongoJobQueue)
+        .getCollection()
+        .updateOne({ _id: id }, { $set: { maxAttempts } })
     },
     dispose: async (backend) => {
       await backend.shutdown()
@@ -695,6 +728,308 @@ describe.each(fixtures)('backend contract: $name', (fixture) => {
       await backend.completeClaimed(claim!.id, token),
     ).toBe('completed')
     expect((await readJob(claim!.id)).status).toBe('completed')
+  })
+
+  // du-z0s: the in-memory backends drifted from Mongo in the fields a
+  // transition leaves behind, and no test compared them.
+  describe('fields each transition leaves behind', () => {
+    const CLAIMED = new Date('2026-05-01T00:00:00.000Z')
+    const SETTLED = new Date('2026-05-01T00:00:10.000Z')
+    const FOLLOWER_NOTE =
+      '(superseded: a queued follow-up already covers this work)'
+    const PENDING_SCOPE = {
+      dedupeKey: 'transition',
+      dedupeScope: 'pending' as const,
+    }
+
+    interface Outcome {
+      status: JobStatus
+      failReason?: string
+      failureKind?: string
+      failedAt?: Date
+      completedAt?: Date
+      claimedAt?: Date
+      claimToken?: string
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(CLAIMED)
+    })
+
+    /** Compares every field, so a field that should be gone must be gone. */
+    async function expectOutcome(id: string, expected: Outcome): Promise<void> {
+      const job = await readJob(id)
+      expect(job).not.toHaveProperty('claimToken')
+      const token = await fixture.storedToken(backend, id)
+      expect({
+        status: job.status,
+        failReason: job.failReason,
+        failureKind: job.failureKind,
+        failedAt: job.failedAt,
+        completedAt: job.completedAt,
+        claimedAt: job.claimedAt,
+        claimToken: token,
+      }).toEqual(expected)
+    }
+
+    async function claimThenSettle(options: EnqueueOptions = {}) {
+      const claim = await backend.claimOrEnqueue('transition', {}, options)
+      const token = requireClaimToken(claim)
+      vi.setSystemTime(SETTLED)
+      return { id: claim!.id, token }
+    }
+
+    /** Leaves a pending job that failed once and still has its old claim. */
+    async function failOnce(maxAttempts = 3, options: EnqueueOptions = {}) {
+      const claimed = await claimThenSettle({
+        ...options,
+        maxAttempts,
+        backoff: 'fixed',
+        backoffDelay: 1_000,
+      })
+      expect(
+        await backend.fail(claimed.id, 'first failure', claimed.token),
+      ).toEqual({ status: 'retry-scheduled' })
+      return claimed
+    }
+
+    const RETRY_DUE = new Date(SETTLED.getTime() + 60_000)
+
+    it('complete', async () => {
+      const { id, token } = await claimThenSettle()
+      await backend.complete(id, token)
+      await expectOutcome(id, {
+        status: 'completed',
+        completedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('fail with attempts left', async () => {
+      const { id, token } = await failOnce()
+      await expectOutcome(id, {
+        status: 'pending',
+        failReason: 'first failure',
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('the next attempt sees why the last one failed', async () => {
+      const { id } = await failOnce()
+      vi.setSystemTime(RETRY_DUE)
+      const second = await claimJob('transition')
+      expect(second.failReason).toBe('first failure')
+      await expectOutcome(id, {
+        status: 'active',
+        failReason: 'first failure',
+        claimedAt: RETRY_DUE,
+        claimToken: requireClaimToken(second),
+      })
+    })
+
+    it.each(['complete', 'completeClaimed'] as const)(
+      '%s after an earlier failed attempt clears the old reason',
+      async (method) => {
+        const { id } = await failOnce()
+        vi.setSystemTime(RETRY_DUE)
+        const token = requireClaimToken(await claimJob('transition'))
+        await backend[method]!(id, token)
+        await expectOutcome(id, {
+          status: 'completed',
+          completedAt: RETRY_DUE,
+          claimedAt: RETRY_DUE,
+          claimToken: token,
+        })
+      },
+    )
+
+    it('fail with no attempts left', async () => {
+      const { id, token } = await claimThenSettle({ maxAttempts: 1 })
+      await backend.fail(id, 'spent', token)
+      await expectOutcome(id, {
+        status: 'failed',
+        failReason: 'spent',
+        failureKind: 'retries-exhausted',
+        failedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('failFatal', async () => {
+      const { id, token } = await claimThenSettle()
+      await backend.failFatal(id, 'poison', token)
+      await expectOutcome(id, {
+        status: 'failed',
+        failReason: 'poison',
+        failureKind: 'fatal',
+        failedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('completeClaimed on a failed job clears every failure field', async () => {
+      const { id, token } = await claimThenSettle()
+      await backend.failFatal(id, 'poison', token)
+      expect(await backend.completeClaimed!(id, token)).toBe('completed')
+      await expectOutcome(id, {
+        status: 'completed',
+        completedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('fail behind a queued follower', async () => {
+      const { id, token } = await claimThenSettle(PENDING_SCOPE)
+      await enqueueJob('transition', {}, PENDING_SCOPE)
+      expect(await backend.fail(id, 'boom', token)).toEqual({
+        status: 'superseded',
+      })
+      await expectOutcome(id, {
+        status: 'superseded',
+        failReason: `boom ${FOLLOWER_NOTE}`,
+        failedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('release behind a queued follower', async () => {
+      const { id, token } = await claimThenSettle(PENDING_SCOPE)
+      await enqueueJob('transition', {}, PENDING_SCOPE)
+      expect(await backend.release(id, token)).toEqual({ status: 'superseded' })
+      await expectOutcome(id, {
+        status: 'superseded',
+        failReason: `Released ${FOLLOWER_NOTE}`,
+        failedAt: SETTLED,
+        claimedAt: CLAIMED,
+        claimToken: token,
+      })
+    })
+
+    it('release clears the claim', async () => {
+      const { id, token } = await claimThenSettle()
+      await backend.release(id, token)
+      await expectOutcome(id, { status: 'pending' })
+    })
+
+    it('release keeps the reason of an earlier failed attempt', async () => {
+      const { id } = await failOnce()
+      vi.setSystemTime(RETRY_DUE)
+      await backend.release(id, requireClaimToken(await claimJob('transition')))
+      await expectOutcome(id, {
+        status: 'pending',
+        failReason: 'first failure',
+      })
+    })
+
+    it('retry clears the failure and the dead claim', async () => {
+      const { id, token } = await claimThenSettle()
+      await backend.failFatal(id, 'poison', token)
+      expect(await backend.retry(id)).toBe(true)
+      await expectOutcome(id, { status: 'pending' })
+    })
+
+    // An operator lowers maxAttempts while a retry waits, so the job is spent
+    // when a worker reaches it. The write also drops the last run's claim.
+    it.each(['claimNext', 'claimNextByKey'] as const)(
+      'spent at claim through %s',
+      async (method) => {
+        const { id } = await failOnce(3, PENDING_SCOPE)
+        await fixture.editMaxAttempts(backend, id, 1)
+        vi.setSystemTime(RETRY_DUE)
+        expect(
+          method === 'claimNext'
+            ? await backend.claimNext('transition')
+            : await backend.claimNextByKey!('transition', 'transition'),
+        ).toBeNull()
+        await expectOutcome(id, {
+          status: 'failed',
+          failReason: 'Retries exhausted before claim',
+          failureKind: 'retries-exhausted',
+          failedAt: RETRY_DUE,
+        })
+      },
+    )
+  })
+
+  // du-z0s: Mongo stores a copy. The in-memory backends kept the producer's
+  // object, so a later change to it rewrote a job that was already queued.
+  describe('payload isolation', () => {
+    const payload = () => ({ items: [{ n: 1 }], at: new Date(0) })
+    function mutate(data: ReturnType<typeof payload>): void {
+      data.items[0]!.n = 99
+      data.items.push({ n: 2 })
+      data.at.setTime(1)
+    }
+
+    it('a producer cannot change a job after enqueue', async () => {
+      const data = payload()
+      const id = await enqueueJob('isolated', data)
+      mutate(data)
+      expect((await readJob(id)).data).toEqual(payload())
+    })
+
+    it('a producer cannot change a job after claimOrEnqueue', async () => {
+      const data = payload()
+      const claim = await backend.claimOrEnqueue('isolated', data)
+      mutate(data)
+      expect((await readJob(claim!.id)).data).toEqual(payload())
+    })
+
+    it('a producer cannot change a coalesced follower', async () => {
+      const options = {
+        dedupeKey: 'isolated',
+        dedupeScope: 'pending' as const,
+        coalesce: 'latest' as const,
+      }
+      const active = await backend.claimOrEnqueue('isolated', {}, options)
+      const created = payload()
+      await backend.claimOrEnqueue('isolated', created, options)
+      mutate(created)
+      const query = { type: 'isolated', status: 'pending' }
+      expect((await backend.findOne(query))!.data).toEqual(payload())
+
+      const replaced = payload()
+      await backend.claimOrEnqueue('isolated', replaced, options)
+      mutate(replaced)
+      expect((await backend.findOne(query))!.data).toEqual(payload())
+      await active!.complete()
+    })
+
+    it('a handler that changes its payload does not change the retry', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      const id = await enqueueJob('isolated', payload(), {
+        backoff: 'fixed',
+        backoffDelay: 1_000,
+      })
+      const first = await claimJob('isolated')
+      mutate(first.data as ReturnType<typeof payload>)
+      await backend.fail(id, 'transient', requireClaimToken(first))
+      vi.setSystemTime(Date.now() + 60_000)
+      expect((await claimJob('isolated')).data).toEqual(payload())
+    })
+  })
+
+  // du-z0s: Mongo stored a missing key as null, but `Job` declares undefined.
+  it('reports a missing dedupeKey and dedupeScope as undefined', async () => {
+    const id = await enqueueJob('unkeyed')
+    const claim = await claimJob('unkeyed')
+    const inline = await backend.claimOrEnqueue('unkeyed', {})
+    const views = [await readJob(id), claim, inline!]
+    await backend.failFatal(id, 'dead', requireClaimToken(claim))
+    views.push(...(await backend.listFailed({ type: 'unkeyed' })))
+
+    expect(views).toHaveLength(4)
+    for (const job of views) {
+      expect(job.dedupeKey).toBeUndefined()
+      expect(job.dedupeScope).toBeUndefined()
+    }
   })
 })
 

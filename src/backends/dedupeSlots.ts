@@ -21,3 +21,8 @@ export function hasDedupeCollision(
   }
   return false
 }
+
+/** `failReason` of a run retired because a queued follower covers its work. */
+export function supersededReason(reason: string): string {
+  return `${reason} (superseded: a queued follow-up already covers this work)`
+}

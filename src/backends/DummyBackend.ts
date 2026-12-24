@@ -44,7 +44,8 @@ import type {
 
 import { backlogAge } from './backlogAge'
 import { retryBackoffMs } from './backoff'
-import { hasDedupeCollision } from './dedupeSlots'
+import { clonePayload } from './clonePayload'
+import { hasDedupeCollision, supersededReason } from './dedupeSlots'
 import type { IJobQueueBackend } from './IJobQueueBackend'
 import {
   DEFAULT_RETENTION_MS,
@@ -128,7 +129,7 @@ export class DummyBackend implements IJobQueueBackend {
     return {
       id: job.id,
       type: job.type,
-      data: job.data,
+      data: clonePayload(job.data),
       status: job.status,
       attempt: job.attempt,
       maxAttempts: job.maxAttempts,
@@ -138,6 +139,7 @@ export class DummyBackend implements IJobQueueBackend {
       runAt: job.runAt,
       createdAt: job.createdAt,
       claimedAt: job.claimedAt,
+      completedAt: job.completedAt,
       failedAt: job.failedAt,
       failReason: job.failReason,
       failureKind: job.failureKind,
@@ -174,6 +176,9 @@ export class DummyBackend implements IJobQueueBackend {
       job.failureKind = 'retries-exhausted'
       job.failReason = 'Retries exhausted before claim'
       job.failedAt = new Date()
+      // An earlier run's claim must not outlive this write.
+      delete job.claimedAt
+      delete job.claimToken
       return false
     }
     this.markClaimed(job)
@@ -231,7 +236,7 @@ export class DummyBackend implements IJobQueueBackend {
     const job: RecordedJob = {
       id: this.generateId(),
       type,
-      data,
+      data: clonePayload(data),
       status: 'pending',
       priority: options.priority ?? 0,
       attempt: 0,
@@ -276,7 +281,7 @@ export class DummyBackend implements IJobQueueBackend {
       )
       if (pending) {
         if (options.coalesce === 'latest' && pending.type === type) {
-          pending.data = data
+          pending.data = clonePayload(data)
         }
         return null
       }
@@ -304,7 +309,7 @@ export class DummyBackend implements IJobQueueBackend {
     const job: RecordedJob<T> = {
       id: this.generateId(),
       type,
-      data,
+      data: clonePayload(data),
       status: 'active',
       priority: options.priority ?? 0,
       attempt: 1,
@@ -432,6 +437,15 @@ export class DummyBackend implements IJobQueueBackend {
     return null
   }
 
+  /** A completed job keeps no trace of an earlier failure, like Mongo. */
+  private markCompleted(job: RecordedJob): void {
+    job.status = 'completed'
+    job.completedAt = new Date()
+    delete job.failedAt
+    delete job.failReason
+    delete job.failureKind
+  }
+
   async complete(
     jobId: string,
     claimToken?: string,
@@ -444,17 +458,13 @@ export class DummyBackend implements IJobQueueBackend {
       claimToken !== undefined &&
       job.claimToken === claimToken
     ) {
-      job.status = 'completed'
-      job.completedAt = new Date()
-      delete job.failedAt
-      delete job.failReason
-      delete job.failureKind
+      this.markCompleted(job)
       return { status: 'completed' }
     }
     const miss = this.terminalTransitionMiss(job, claimToken)
     if (miss) return miss
-    job.status = 'completed'
-    job.completedAt = new Date()
+
+    this.markCompleted(job)
     return { status: 'completed' }
   }
 
@@ -480,13 +490,17 @@ export class DummyBackend implements IJobQueueBackend {
       )
     if (hasPendingFollower) {
       job.status = 'superseded'
-      job.failReason = truncateLogMessage(reason, this.maxLogMessageBytes)
+      job.failReason = truncateLogMessage(
+        supersededReason(reason),
+        this.maxLogMessageBytes,
+      )
       job.failedAt = new Date()
       return { status: 'superseded' }
     }
+    // Kept on a retry too: the next attempt can read why the last one failed.
+    job.failReason = truncateLogMessage(reason, this.maxLogMessageBytes)
     if (job.attempt >= job.maxAttempts) {
       job.status = 'failed'
-      job.failReason = truncateLogMessage(reason, this.maxLogMessageBytes)
       job.failureKind = 'retries-exhausted'
       job.failedAt = new Date()
       job.failedByLifecycleWrite = true
@@ -549,8 +563,7 @@ export class DummyBackend implements IJobQueueBackend {
       )
     if (blocked) {
       job.status = 'superseded'
-      job.failReason =
-        'released: a queued follow-up already covers this work'
+      job.failReason = supersededReason('Released')
       job.failedAt = new Date()
       return { status: 'superseded' }
     }
@@ -629,10 +642,7 @@ export class DummyBackend implements IJobQueueBackend {
   ): Promise<CompleteClaimedResult> {
     const job = this.jobs.find((j) => j.id === jobId)
     return completeClaimedInMemory(job, claimToken, () => {
-      if (job) {
-        job.status = 'completed'
-        job.completedAt = new Date()
-      }
+      if (job) this.markCompleted(job)
     })
   }
 
@@ -688,6 +698,8 @@ export class DummyBackend implements IJobQueueBackend {
     delete job.failReason
     delete job.failedAt
     delete job.failureKind
+    delete job.claimedAt
+    delete job.claimToken
     await this.log(jobId, 'Manual replay: returned to pending')
     return true
   }
@@ -705,22 +717,7 @@ export class DummyBackend implements IJobQueueBackend {
 
   async findOne<T>(query: Record<string, unknown>): Promise<Job<T> | null> {
     const job = this.jobs.find((j) => this.matchesQuery(j, query))
-    if (!job) return null
-
-    return {
-      id: job.id,
-      type: job.type,
-      data: job.data as T,
-      status: job.status,
-      attempt: job.attempt,
-      maxAttempts: job.maxAttempts,
-      priority: job.priority,
-      dedupeKey: job.dedupeKey,
-      dedupeScope: job.dedupeScope,
-      runAt: job.runAt,
-      createdAt: job.createdAt,
-      claimedAt: job.claimedAt,
-    }
+    return job ? this.toJob(job as RecordedJob<T>) : null
   }
 
   /** Simple query matching for common patterns used in tests */

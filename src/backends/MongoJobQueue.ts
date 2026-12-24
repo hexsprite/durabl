@@ -44,6 +44,7 @@ import type {
 } from '../types'
 
 import { retryBackoffMs } from './backoff'
+import { supersededReason } from './dedupeSlots'
 import {
   localClaimedAt,
   type IJobQueueBackend,
@@ -1058,11 +1059,10 @@ export class MongoJobQueue implements IJobQueueBackend {
     now: Date,
     terminalReceipt?: TerminalReceipt,
   ): Promise<number> {
-    const note = `${reason} (superseded: a queued follow-up already covers this work)`
     const res = await this.collection.updateOne(filter, {
       $set: {
         status: 'superseded' as JobStatus,
-        failReason: this.clipReason(note),
+        failReason: this.clipReason(supersededReason(reason)),
         failedAt: now,
         ...(terminalReceipt
           ? this.terminalReceiptWrite(terminalReceipt)

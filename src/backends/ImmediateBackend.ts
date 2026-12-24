@@ -52,7 +52,8 @@ import type {
 
 import { backlogAge } from './backlogAge'
 import { retryBackoffMs } from './backoff'
-import { hasDedupeCollision } from './dedupeSlots'
+import { clonePayload } from './clonePayload'
+import { hasDedupeCollision, supersededReason } from './dedupeSlots'
 import {
   registerInlineProcessor,
   type IJobQueueBackend,
@@ -105,10 +106,12 @@ export class ImmediateBackend implements IJobQueueBackend {
       backoffDelay: _backoffDelay,
       backoffMaxDelay: _backoffMaxDelay,
       claimToken,
+      data,
       ...publicJob
     } = job
     return {
       ...publicJob,
+      data: clonePayload(data),
       ...(includeClaimToken ? { claimToken } : {}),
     }
   }
@@ -139,8 +142,12 @@ export class ImmediateBackend implements IJobQueueBackend {
     if (job.attempt >= job.maxAttempts) {
       job.status = 'failed'
       job.failedAt = new Date()
+      job.failReason = 'Retries exhausted before claim'
       job.failureKind = 'retries-exhausted'
       job.failedByLifecycleWrite = true
+      // An earlier run's claim must not outlive this write.
+      delete job.claimedAt
+      delete job.claimToken
       return false
     }
     this.markClaimed(job)
@@ -209,7 +216,7 @@ export class ImmediateBackend implements IJobQueueBackend {
     const job: ImmediateJob = {
       id: jobId,
       type,
-      data,
+      data: clonePayload(data),
       status: processor ? 'active' : 'pending',
       attempt: processor ? 1 : 0,
       maxAttempts: options.maxAttempts ?? 3,
@@ -247,7 +254,7 @@ export class ImmediateBackend implements IJobQueueBackend {
         if (job.dedupeKey !== options.dedupeKey) continue
         if (job.status === 'pending') {
           if (options.coalesce === 'latest' && job.type === type) {
-            job.data = data
+            job.data = clonePayload(data)
           }
           return null
         }
@@ -262,7 +269,7 @@ export class ImmediateBackend implements IJobQueueBackend {
           const follower: ImmediateJob<T> = {
             id: this.generateId(),
             type,
-            data,
+            data: clonePayload(data),
             status: 'pending',
             attempt: 0,
             maxAttempts: options.maxAttempts ?? 3,
@@ -287,7 +294,7 @@ export class ImmediateBackend implements IJobQueueBackend {
     const job: ImmediateJob<T> = {
       id: jobId,
       type,
-      data,
+      data: clonePayload(data),
       status: 'active',
       attempt: 1,
       maxAttempts: options.maxAttempts ?? 3,
@@ -399,6 +406,15 @@ export class ImmediateBackend implements IJobQueueBackend {
     return null
   }
 
+  /** A completed job keeps no trace of an earlier failure, like Mongo. */
+  private markCompleted(job: ImmediateJob): void {
+    job.status = 'completed'
+    job.completedAt = new Date()
+    delete job.failedAt
+    delete job.failReason
+    delete job.failureKind
+  }
+
   async complete(
     jobId: string,
     claimToken?: string,
@@ -411,18 +427,13 @@ export class ImmediateBackend implements IJobQueueBackend {
       claimToken !== undefined &&
       job.claimToken === claimToken
     ) {
-      job.status = 'completed'
-      job.completedAt = new Date()
-      delete job.failedAt
-      delete job.failReason
-      delete job.failureKind
+      this.markCompleted(job)
       return { status: 'completed' }
     }
     const miss = this.terminalTransitionMiss(job, claimToken)
     if (miss) return miss
 
-    job.status = 'completed'
-    job.completedAt = new Date()
+    this.markCompleted(job)
     return { status: 'completed' }
   }
 
@@ -455,6 +466,10 @@ export class ImmediateBackend implements IJobQueueBackend {
     }
     if (hasPendingFollower) {
       job.status = 'superseded'
+      job.failReason = truncateLogMessage(
+        supersededReason(reason),
+        DEFAULT_MAX_LOG_MESSAGE_BYTES,
+      )
       job.failedAt = new Date()
       return { status: 'superseded' }
     }
@@ -520,8 +535,7 @@ export class ImmediateBackend implements IJobQueueBackend {
       )
     if (blocked) {
       job.status = 'superseded'
-      job.failReason =
-        'released: a queued follow-up already covers this work'
+      job.failReason = supersededReason('Released')
       job.failedAt = new Date()
       return { status: 'superseded' }
     }
@@ -593,15 +607,7 @@ export class ImmediateBackend implements IJobQueueBackend {
   ): Promise<CompleteClaimedResult> {
     return completeClaimedInMemory(this.journalView(jobId), claimToken, () => {
       const job = this.jobs.get(jobId)
-      if (job) {
-        job.status = 'completed'
-        job.completedAt = new Date()
-        // A reaper-failed-but-actually-complete run flips back — clear the
-        // stale failure markers, mirroring MongoJobQueue.completeClaimed.
-        delete job.failReason
-        delete job.failedAt
-        delete job.failureKind
-      }
+      if (job) this.markCompleted(job)
     })
   }
 
@@ -661,6 +667,8 @@ export class ImmediateBackend implements IJobQueueBackend {
     delete job.failReason
     delete job.failedAt
     delete job.failureKind
+    delete job.claimedAt
+    delete job.claimToken
     return true
   }
 
