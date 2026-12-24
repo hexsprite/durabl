@@ -12,11 +12,16 @@
  * path safe to adopt — it never exits the process, it never clobbers a host's
  * own listeners, and a second signal does not start a second drain.
  */
+import { spawn } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
+
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { IJobQueueBackend } from '../src/backends/IJobQueueBackend'
 import { JobQueue } from '../src/JobQueue'
 import type { Job, JobHandle, QueueStats } from '../src/types'
+
+import { waitUntil } from './waitUntil'
 
 const silent = {
   child: () => silent,
@@ -196,5 +201,60 @@ describe('JobQueue.installSignalHandlers', () => {
     release?.()
     await queue.draining
     expect(backend.complete).toHaveBeenCalled()
+  })
+
+  // Symptom (du-d7k): process.once put Node's default action back after the
+  // first SIGTERM, so a second one killed the process mid-handler with 143.
+  // Only real signals show this: process.emit never runs the default action.
+  it('finishes the drain when a second real SIGTERM arrives', async () => {
+    const child = spawn(
+      process.execPath,
+      [
+        '--import',
+        'jiti/register',
+        fileURLToPath(new URL('./fixtures/signalDrain.ts', import.meta.url)),
+      ],
+      { stdio: ['pipe', 'pipe', 'inherit'] },
+    )
+    let output = ''
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString()
+    })
+    const exited = new Promise<{ code: number | null; signal: string | null }>(
+      (resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }))
+      },
+    )
+    const gone = () => child.exitCode !== null || child.signalCode !== null
+    try {
+      await waitUntil(() => output.includes('job started') || gone(), 20_000)
+      child.kill('SIGTERM')
+      await waitUntil(() => output.includes('draining queue') || gone())
+      child.kill('SIGTERM')
+      await waitUntil(() => output.includes('second shutdown signal') || gone())
+      child.stdin.end()
+
+      expect(await exited).toEqual({ code: 0, signal: null })
+      expect(output).toContain('second shutdown signal received')
+      expect(output).toContain('job finished')
+      expect(output).toContain('drained')
+    } finally {
+      child.kill('SIGKILL')
+    }
+  })
+
+  // A host that lingers after the drain must stay killable.
+  it('gives the signal back to the host once the drain has finished', async () => {
+    const before = process.listenerCount(SIG)
+    const queue = new JobQueue(makeBackend(), silent)
+    uninstalls.push(
+      queue.installSignalHandlers({ signals: [SIG], timeoutMs: 50 }),
+    )
+
+    process.emit(SIG)
+    expect(process.listenerCount(SIG)).toBe(before + 1)
+    await queue.draining
+
+    expect(process.listenerCount(SIG)).toBe(before)
   })
 })
