@@ -16,6 +16,7 @@ concurrency:
 jobs:
   entry:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     # The escape hatch. Apply `no-changelog` for a pure refactor, a test-only
     # change, or anything a consumer cannot observe.
@@ -37,12 +38,12 @@ jobs:
 
           # Only the shipped surface counts. Tests and internal tooling can
           # change without a consumer noticing.
-          if ! echo "$changed" | grep -qE '^src/'; then
+          if ! grep -qE '^src/' <<<"$changed"; then
             echo "No src/ changes. Nothing to document."
             exit 0
           fi
 
-          if echo "$changed" | grep -qx 'CHANGELOG.md'; then
+          if grep -qx 'CHANGELOG.md' <<<"$changed"; then
             echo "CHANGELOG.md updated."
             exit 0
           fi
