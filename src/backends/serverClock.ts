@@ -109,10 +109,11 @@ export class ServerClock {
   }
 
   /**
-   * Wait for a first measurement, and make it if nobody has. A claim needs
-   * this: it can run before `start()`, and a lease stamped with the raw host
-   * clock can look stale to every other host. If the measurement fails, the
-   * local clock stays in force and the next caller tries again.
+   * Wait for a first measurement, and make it if nobody has. Anything that can
+   * run before `start()` and compares or stamps a due time or a lease needs
+   * this: hosts that mix raw and server time run jobs late or take back live
+   * ones. If the measurement fails, the local clock stays in force and the next
+   * caller tries again.
    */
   async measured(): Promise<void> {
     if (!this.measure || this.hasMeasured) return

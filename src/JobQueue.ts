@@ -744,7 +744,8 @@ export class JobQueue {
    * process. After it ends the listeners are removed, and a signal that arrived
    * meanwhile is sent to the process again. A framework that re-raises the
    * signal to exit (NestJS `enableShutdownHooks`) therefore still exits, after
-   * the drain. Code that awaits {@link draining} runs before the signal is sent.
+   * the drain. The signal can end the process before asynchronous work after
+   * `await queue.draining` finishes.
    *
    * @param opts.signals which signals to handle. Default: SIGTERM, SIGINT.
    * @param opts.timeoutMs drain budget, passed to {@link shutdown}. Must fit

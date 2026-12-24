@@ -195,7 +195,7 @@ describe('MongoJobQueue under clock skew', () => {
     },
   )
 
-  describe('claims before startup()', () => {
+  describe('calls before startup()', () => {
     /** A backend on a skewed host that has not run startup() yet. */
     function unstarted(skewMs: number, useChangeStreams = false): MongoJobQueue {
       setClockSkew(skewMs)
@@ -232,6 +232,47 @@ describe('MongoJobQueue under clock skew', () => {
       const active = await producer.getCollection().findOne({ status: 'active' })
       const leaseAgeMs = realNow() - active!.claimedAt!.getTime()
       expect(Math.abs(leaseAgeMs)).toBeLessThan(visibilityTimeoutMs)
+    })
+
+    // Symptom: claims used server time, but the enqueue used the raw host clock.
+    // On a host 5 min ahead, a job due now waited 5 min.
+    it('enqueue schedules the job on server time', async () => {
+      const observer = await host(0)
+
+      await unstarted(FIVE_MIN).enqueue('t', {})
+
+      const job = await observer.getCollection().findOne({})
+      const dueInMs = job!.runAt.getTime() - realNow()
+      expect(Math.abs(dueInMs)).toBeLessThan(FIVE_MIN / 2)
+    })
+
+    it('retry schedules the job on server time', async () => {
+      const worker = await host(0)
+      const id = await worker.enqueue('t', {}, { maxAttempts: 1 })
+      await worker.claimNext('t')
+      await worker
+        .getCollection()
+        .updateOne({ _id: id! }, { $set: { status: 'failed' } })
+
+      expect(await unstarted(FIVE_MIN).retry(id!)).toBe(true)
+
+      const job = await worker.getCollection().findOne({})
+      const dueInMs = job!.runAt.getTime() - realNow()
+      expect(Math.abs(dueInMs)).toBeLessThan(FIVE_MIN / 2)
+    })
+
+    // Symptom: a reaper that started first saw a fresh lease as stale and took
+    // the job back while its worker was still running it.
+    it('recoverStuckJobs leaves a live lease alone', async () => {
+      const worker = await host(0)
+      await worker.enqueue('t', {})
+      expect(await worker.claimNext('t')).not.toBeNull()
+
+      const reaper = unstarted(2 * visibilityTimeoutMs)
+
+      expect(await reaper.recoverStuckJobs(visibilityTimeoutMs)).toBe(0)
+      const job = await worker.getCollection().findOne({})
+      expect(job?.status).toBe('active')
     })
 
     it('does not run a delayed job early when process() comes before startup()', async () => {
