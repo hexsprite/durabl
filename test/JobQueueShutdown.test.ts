@@ -209,6 +209,38 @@ describe('JobQueue.shutdown()', () => {
     expect(elapsed).toBeLessThan(1000)
   })
 
+  // Symptom: with a frozen mongod, closing the change stream never returned, so
+  // shutdown hung and the signal handlers ignored every SIGTERM meanwhile.
+  it('resolves when the backend never finishes shutting down, and logs a late failure', async () => {
+    const backend = new DummyBackend()
+    let fail!: (err: Error) => void
+    backend.shutdown = () =>
+      new Promise<void>((_resolve, reject) => {
+        fail = reject
+      })
+    const warnings: unknown[][] = []
+    const logger = {
+      ...silentLogger,
+      warn: (...args: unknown[]) => void warnings.push(args),
+      child: () => logger,
+    }
+    const queue = new JobQueue(backend, logger)
+
+    const outcome = await Promise.race([
+      queue.shutdown(50).then(() => 'resolved'),
+      new Promise((resolve) => setTimeout(() => resolve('hung'), 3000)),
+    ])
+    expect(outcome).toBe('resolved')
+
+    const err = new Error('connection lost')
+    fail(err)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(warnings).toContainEqual([
+      { err },
+      'backend shutdown failed after its deadline',
+    ])
+  })
+
   it('waits for an in-flight claimOrEnqueue and hands its job back', async () => {
     const backend = new DummyBackend()
     const claimOrEnqueue = backend.claimOrEnqueue.bind(backend)

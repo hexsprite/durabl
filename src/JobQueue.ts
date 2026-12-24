@@ -116,7 +116,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1
 /** Default cadence for the built-in reaper timer ({@link JobQueue.startReaper}). */
 const DEFAULT_REAPER_INTERVAL_MS = 60000
 const DEFAULT_MAX_DRAINS = 10
-/** Maximum wait for all post-abort release writes during shutdown. */
+/** Maximum wait in shutdown for release writes, then for the backend to close. */
 const SHUTDOWN_RELEASE_WAIT_MS = 1000
 /**
  * Retry policy for a managed lifecycle write that throws: tries in total, the
@@ -819,8 +819,8 @@ export class JobQueue {
    * Stop claims immediately, allow a grace period, then cancel and release any
    * remaining managed claims. The grace period also covers claims already sent
    * to the backend: a job they return is released. Release writes get a
-   * separate fixed one-second bound so a broken backend cannot hang process
-   * shutdown.
+   * separate fixed one-second bound, and so does closing the backend, so a
+   * broken backend cannot hang process shutdown.
    */
   async shutdown(timeoutMs = 30000): Promise<void> {
     this.isShuttingDown = true
@@ -862,7 +862,22 @@ export class JobQueue {
       )
     }
 
-    await this.backend.shutdown(timeoutMs)
+    await this.shutdownBackend(timeoutMs)
+  }
+
+  /**
+   * Close the backend, for at most the release bound. A frozen Mongo never
+   * answers the change-stream close, and shutdown must still end.
+   */
+  private async shutdownBackend(timeoutMs: number): Promise<void> {
+    let late = false
+    const closing = Promise.resolve(this.backend.shutdown(timeoutMs))
+    closing.catch((err: unknown) => {
+      if (!late) return // The caller gets this one.
+      this.log.warn({ err }, 'backend shutdown failed after its deadline')
+    })
+    await this.waitWithin(closing, SHUTDOWN_RELEASE_WAIT_MS)
+    late = true
   }
 
   /**
