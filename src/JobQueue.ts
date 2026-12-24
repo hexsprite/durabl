@@ -111,6 +111,8 @@ const DEFAULT_POLL_INTERVAL_MS = 5000
 const PUSH_POLL_INTERVAL_MS = 60000
 /** Default reaper visibility timeout. */
 const DEFAULT_VISIBILITY_TIMEOUT_MS = 300000
+/** Longest delay setTimeout can hold; Node turns a longer one into 1ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1
 /** Default cadence for the built-in reaper timer ({@link JobQueue.startReaper}). */
 const DEFAULT_REAPER_INTERVAL_MS = 60000
 const DEFAULT_MAX_DRAINS = 10
@@ -153,7 +155,8 @@ export interface JobQueueOptions {
    * source of truth (§7.1): the {@link Orchestrator} reads it to size the
    * heartbeat, and {@link JobQueue.startReaper} passes it to the backend's
    * `recoverStuckJobs()` — configure it here, nowhere else.
-   * Must be a positive finite number. Default: 300000.
+   * Must be a positive number, at most 2147483647 (about 24.8 days), which is
+   * the longest delay a Node timer can hold. Default: 300000.
    */
   visibilityTimeoutMs?: number
   /**
@@ -163,7 +166,8 @@ export interface JobQueueOptions {
    * Logs are for a human reading an incident; this is for a machine counting.
    * Called synchronously and fire-and-forget: a throwing sink is caught and
    * reported through the logger, never allowed to fail a job or take down a
-   * worker — same reasoning as the fire-and-forget `ctx.log` write.
+   * worker — same reasoning as the fire-and-forget `ctx.log` write. An async
+   * sink that rejects is reported the same way; the queue does not wait for it.
    */
   onJobEvent?: JobEventSink
 }
@@ -216,6 +220,12 @@ export class JobQueue {
     ) {
       throw new Error(
         `visibilityTimeoutMs must be a positive finite number of milliseconds, got ${this.visibilityTimeoutMs}`,
+      )
+    }
+    // The lease deadline is a timer. An overflow would abort every run at once.
+    if (this.visibilityTimeoutMs > MAX_TIMER_MS) {
+      throw new Error(
+        `visibilityTimeoutMs must be at most ${MAX_TIMER_MS} milliseconds (about 24.8 days), got ${this.visibilityTimeoutMs}`,
       )
     }
     // A backend may implement onJobAvailable but return null when push is
@@ -990,10 +1000,15 @@ export class JobQueue {
    */
   private emit(event: JobEvent): void {
     if (!this.onJobEvent) return
-    try {
-      this.onJobEvent(event)
-    } catch (err) {
+    const report = (err: unknown): void => {
       this.log.warn({ err, kind: event.kind }, 'onJobEvent sink threw')
+    }
+    try {
+      // The type says void, but TypeScript lets an async function through.
+      const returned: unknown = this.onJobEvent(event)
+      if (returned) Promise.resolve(returned).catch(report)
+    } catch (err) {
+      report(err)
     }
   }
 

@@ -334,4 +334,18 @@ describe('JobQueue visibilityTimeoutMs validation', () => {
       () => new JobQueue(backend, silentLogger, { visibilityTimeoutMs: NaN }),
     ).toThrow(/visibilityTimeoutMs/)
   })
+
+  // Symptom (du-jcu): with 30 days configured, setTimeout clamped the lease
+  // deadline to 1ms and aborted every run right after its claim.
+  it('accepts the longest window a timer can hold and rejects one above it', () => {
+    const longest = 2 ** 31 - 1
+    const accepted = new JobQueue(backend, silentLogger, {
+      visibilityTimeoutMs: longest,
+    })
+    expect(accepted.visibilityTimeoutMs).toBe(longest)
+    expect(
+      () =>
+        new JobQueue(backend, silentLogger, { visibilityTimeoutMs: longest + 1 }),
+    ).toThrow(/visibilityTimeoutMs must be at most 2147483647/)
+  })
 })
