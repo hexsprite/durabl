@@ -21,10 +21,12 @@ import type { DedupeScope, JobDoc } from '../src/types'
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 import {
   type FaultProfile,
+  type InjectedFault,
   makeFaultyBackend,
   makeRng,
 } from './model/FaultyBackend'
-import { checkInvariants, type ModelJob } from './model/queueModel'
+import { checkInvariants, checkNoLostJobs, type ModelJob } from './model/queueModel'
+import { toModelJob } from './model/scenario'
 
 /** Fixed seed set: deterministic, and finishes fast enough for every PR. */
 const SEEDS = (process.env.CHAOS_SEEDS ?? '1,7,13,42,99')
@@ -37,7 +39,7 @@ const PROFILE: FaultProfile = {
   kinds: ['drop', 'throw', 'duplicate', 'delay'],
   // The lifecycle writes. Deliberately not `startup`/`shutdown`: faulting those
   // tests the harness, not the queue.
-  methods: ['enqueue', 'claimNext', 'complete', 'fail', 'heartbeat', 'log'],
+  methods: ['enqueue', 'claimNext', 'complete', 'fail', 'heartbeat', 'log', 'appendStep'],
   delayMs: 3,
 }
 
@@ -45,38 +47,135 @@ const KEYS = ['k1', 'k2', 'k3']
 const SCOPES: DedupeScope[] = ['pending', 'pending+active']
 
 /**
- * Drive a fault-injected workload and return the invariant violations plus the
- * observed job set, so a caller can assert on both.
+ * Record what reaches the real backend, underneath the fault injector: the ids
+ * it created, and how many times a caller's write made each job terminal.
+ */
+function observe(real: MongoJobQueue, collection: Collection<JobDoc>) {
+  const enqueued = new Set<string>()
+  const terminalWrites = new Map<string, number>()
+
+  const enqueue = real.enqueue.bind(real)
+  real.enqueue = async (...args) => {
+    const id = await enqueue(...args)
+    if (id !== null) enqueued.add(id)
+    return id
+  }
+
+  // Judge from the stored document, not the answer: a repeated write may get
+  // the first answer back without writing anything.
+  const violations: string[] = []
+  const counted = async <T>(
+    name: 'complete' | 'fail',
+    jobId: string,
+    token: string | undefined,
+    write: () => Promise<T>,
+  ): Promise<T> => {
+    const read = () => collection.findOne({ _id: jobId })
+    const before = await read()
+    const result = await write()
+    const after = await read()
+    const stamp = (doc: JobDoc | null) =>
+      `${doc?.status}|${doc?.attempt}|${doc?.completedAt?.getTime()}|${doc?.failedAt?.getTime()}`
+    if (stamp(after) === stamp(before)) return result
+    if (after && !['pending', 'active'].includes(after.status)) {
+      terminalWrites.set(jobId, (terminalWrites.get(jobId) ?? 0) + 1)
+    }
+    // Only the holder of the lease may write. `complete` also rescues a job the
+    // reaper failed while its worker was still running.
+    const holds =
+      before?.claimToken === token &&
+      (before?.status === 'active' || (name === 'complete' && before?.status === 'failed'))
+    if (!holds) violations.push(`stale ${name}() changed job ${jobId}`)
+    return result
+  }
+  const complete = real.complete.bind(real)
+  real.complete = (jobId, token) =>
+    counted('complete', jobId, token, () => complete(jobId, token))
+  const fail = real.fail.bind(real)
+  real.fail = (jobId, reason, token) =>
+    counted('fail', jobId, token, () => fail(jobId, reason, token))
+
+  return { enqueued, terminalWrites, violations }
+}
+
+/**
+ * Drive a fault-injected workload and return the violations plus the observed
+ * job set, so a caller can assert on both.
  */
 async function chaosRun(
   db: Db,
   seed: number,
-): Promise<{ violations: string[]; jobs: ModelJob[]; collection: Collection<JobDoc> }> {
+): Promise<{
+  violations: string[]
+  jobs: ModelJob[]
+  injected: InjectedFault[]
+  collection: Collection<JobDoc>
+}> {
   const real = new MongoJobQueue({
     db,
     collectionName: uniqueCollectionName('chaos_jobs'),
   })
   const collection = real.getCollection()
   await real.startup()
+  const seen = observe(real, collection)
 
-  const { backend } = makeFaultyBackend(real, PROFILE, seed)
+  const { backend, injected } = makeFaultyBackend(real, PROFILE, seed)
   const rng = makeRng(seed ^ 0x5f3759df)
+  const violations: string[] = []
+  /** Journal steps a caller was told are stored. */
+  const acked: { jobId: string; seq: number }[] = []
+  /** Every claim so far; old ones become stale after a reap and reclaim. */
+  const claims: { jobId: string; token: string }[] = []
+
+  /** Append a step under `claim`, and check the lease fence held. */
+  const append = async (claim: { jobId: string; token: string }, seq: number) => {
+    const before = await collection.findOne({ _id: claim.jobId })
+    const current = before?.status === 'active' && before.claimToken === claim.token
+    const result = await backend.appendStep!(claim.jobId, claim.token, {
+      seq,
+      name: `step-${seq}`,
+      result: seq,
+      ts: new Date(),
+    })
+    // A 'drop' fault returns nothing: the write never reached the backend.
+    if (result?.status !== 'appended' && result?.status !== 'already-recorded') return
+    if (!current) violations.push(`stale claim appended step ${seq} to job ${claim.jobId}`)
+    acked.push({ jobId: claim.jobId, seq })
+  }
 
   for (let step = 0; step < 40; step++) {
     const key = KEYS[Math.floor(rng() * KEYS.length)]!
     const scope = SCOPES[Math.floor(rng() * SCOPES.length)]!
     const roll = rng()
     try {
-      if (roll < 0.45) {
-        await backend.enqueue('chaos', { step }, { dedupeKey: key, dedupeScope: scope })
-      } else if (roll < 0.8) {
+      if (roll < 0.4) {
+        // No backoff, so a reaped job is claimed again while its first claim
+        // is still around to misbehave.
+        await backend.enqueue(
+          'chaos',
+          { step },
+          { dedupeKey: key, dedupeScope: scope, backoffDelay: 0 },
+        )
+      } else if (roll < 0.7) {
         const claimed = await backend.claimNext('chaos')
         if (claimed) {
+          const claim = { jobId: claimed.id, token: claimed.claimToken! }
+          claims.push(claim)
+          await append(claim, 0)
+          await append(claim, 1)
           // Half the claims are abandoned without a terminal write — this is
           // what worker death actually looks like from the queue's side.
           if (rng() < 0.5) {
             await backend.complete(claimed.id, claimed.claimToken)
           }
+        }
+      } else if (roll < 0.8) {
+        const claim = claims[Math.floor(rng() * claims.length)]
+        if (claim) {
+          // A worker that stalled past its lease wakes up and writes.
+          await append(claim, Math.floor(rng() * 4))
+          if (rng() < 0.5) await backend.complete(claim.jobId, claim.token)
+          else await backend.fail(claim.jobId, 'late failure', claim.token)
         }
       } else {
         // Reaper sweep with a zero window so every active lease looks expired.
@@ -84,13 +183,29 @@ async function chaosRun(
       }
     } catch {
       // Injected faults surface as throws by design; the caller's job is to
-      // stay consistent, which the invariant check below verifies.
+      // stay consistent, which the checks below verify.
     }
   }
 
-  const jobs = (await collection.find({}).toArray()).map(toModelJob)
+  const jobs = (await collection.find({}).toArray()).map((doc) => ({
+    ...toModelJob(doc),
+    terminalWrites: seen.terminalWrites.get(doc._id) ?? 0,
+  }))
+  for (const job of jobs) {
+    const seqs = (await real.readSteps(job.id)).map((s) => s.seq)
+    if (new Set(seqs).size !== seqs.length) {
+      violations.push(`job ${job.id} journal repeats a seq: ${seqs.join(',')}`)
+    }
+    for (const step of acked.filter((a) => a.jobId === job.id)) {
+      if (!seqs.includes(step.seq)) {
+        violations.push(`job ${job.id} lost acknowledged step ${step.seq}`)
+      }
+    }
+  }
   await real.shutdown()
-  return { violations: checkInvariants(jobs), jobs, collection }
+  violations.push(...seen.violations)
+  violations.push(...checkNoLostJobs(jobs, seen.enqueued.size), ...checkInvariants(jobs))
+  return { violations, jobs, injected, collection }
 }
 
 describe('claim/lease invariants survive fault injection', () => {
@@ -121,9 +236,11 @@ describe('claim/lease invariants survive fault injection', () => {
     })
   }
 
-  it('never lets a dedupeKey hold two active jobs, under any seed', async () => {
+  it('faults appendStep every way, and no dedupeKey ever holds two active jobs', async () => {
+    const kinds = new Set<string>()
     for (const seed of SEEDS) {
       const run = await chaosRun(db, seed)
+      run.injected.filter((f) => f.method === 'appendStep').forEach((f) => kinds.add(f.kind))
       const active = run.jobs.filter((j) => j.status === 'active')
       const slots = active
         .filter((j) => j.dedupeKey)
@@ -133,6 +250,8 @@ describe('claim/lease invariants survive fault injection', () => {
         /* already gone */
       })
     }
+    // Without this the appendStep checks could pass by never faulting it.
+    expect([...kinds].sort()).toEqual(['delay', 'drop', 'duplicate', 'throw'])
   })
 
   it('replays a seed identically, which is what makes a failure actionable', async () => {
@@ -149,20 +268,3 @@ describe('claim/lease invariants survive fault injection', () => {
     expect(shape(second.jobs)).toEqual(shape(first.jobs))
   })
 })
-
-function toModelJob(doc: JobDoc): ModelJob {
-  return {
-    id: doc._id,
-    type: doc.type,
-    status: doc.status,
-    attempt: doc.attempt,
-    maxAttempts: doc.maxAttempts,
-    priority: doc.priority,
-    dedupeKey: doc.dedupeKey,
-    dedupeScope: doc.dedupeScope,
-    delayMs: 0,
-    runAtMs: doc.runAt ? doc.runAt.getTime() : 0,
-    executions: doc.attempt,
-    terminalWrites: 0,
-  }
-}

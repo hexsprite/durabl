@@ -2,8 +2,8 @@
  * Reference model for the queue's claim/dedupe/lease semantics.
  *
  * Written for clarity, not performance: it is the executable statement of what
- * the backends are supposed to do, so a generated scenario can be run against
- * both and disagreements reported. Every rule here should be traceable to a
+ * the backends are supposed to do. `scenario.ts` runs a generated scenario
+ * against a backend and {@link ReferenceQueue}, and reports disagreements. Every rule here should be traceable to a
  * documented guarantee — if a rule is in the model but nowhere in the docs, one
  * of the two is wrong.
  *
@@ -38,8 +38,8 @@ export type ModelOp =
   | { kind: 'claim'; type: string }
   | { kind: 'complete'; slot: number }
   | { kind: 'fail'; slot: number }
-  | { kind: 'reap' }
-  | { kind: 'advance'; ms: number }
+  /** A worker writes again with a claim it has already ended. */
+  | { kind: 'replay'; slot: number; write: 'complete' | 'fail' }
 
 /**
  * Invariants that must hold after EVERY operation, against any backend.
@@ -128,4 +128,78 @@ export function activeKeys(jobs: ModelJob[]): Set<string> {
       .filter((j) => j.status === 'active' && j.dedupeKey)
       .map((j) => j.dedupeKey as string),
   )
+}
+
+/** Model time. Claims happen at 0, so any later `runAtMs` is not due. */
+export const MODEL_NOW_MS = 0
+
+/** Delay for delayed jobs and retries: far longer than a scenario runs. */
+export const NEVER_DUE_MS = 60_000
+
+/**
+ * The queue the backends are compared against. It has no clock and no storage:
+ * a job is either due now or not due for the rest of the scenario.
+ */
+export class ReferenceQueue {
+  readonly jobs = new Map<string, ModelJob>()
+
+  private live(dedupeKey: string): ModelJob[] {
+    return [...this.jobs.values()].filter(
+      (j) => j.dedupeKey === dedupeKey && (j.status === 'pending' || j.status === 'active'),
+    )
+  }
+
+  /** What `enqueue` must do with this spec. */
+  admission(spec: ModelJobSpec): 'accept' | 'duplicate' | 'scope-conflict' {
+    if (!spec.dedupeKey) return 'accept'
+    const scope = spec.dedupeScope ?? 'pending+active'
+    const live = this.live(spec.dedupeKey)
+    if (live.some((j) => j.dedupeScope !== scope)) return 'scope-conflict'
+    const taken = live.some((j) => j.status === 'pending' || scope === 'pending+active')
+    return taken ? 'duplicate' : 'accept'
+  }
+
+  add(id: string, spec: ModelJobSpec): void {
+    this.jobs.set(id, {
+      ...spec,
+      id,
+      dedupeScope: spec.dedupeKey ? spec.dedupeScope : undefined,
+      status: 'pending',
+      attempt: 0,
+      runAtMs: MODEL_NOW_MS + spec.delayMs,
+      executions: 0,
+      terminalWrites: 0,
+    })
+  }
+
+  claimable(type: string): ModelJob[] {
+    const jobs = [...this.jobs.values()]
+    const held = activeKeys(jobs)
+    return jobs.filter((j) => j.type === type && isClaimable(j, MODEL_NOW_MS, held))
+  }
+
+  claim(job: ModelJob): void {
+    job.status = 'active'
+    job.attempt++
+    job.executions++
+  }
+
+  /** What `fail` must do to a claimed job. */
+  fail(job: ModelJob): 'superseded' | 'failed-terminal' | 'retry-scheduled' {
+    const follower =
+      job.dedupeKey !== undefined &&
+      job.dedupeScope === 'pending' &&
+      this.live(job.dedupeKey).some((j) => j.status === 'pending')
+    if (follower) {
+      job.status = 'superseded'
+      return 'superseded'
+    }
+    if (job.attempt >= job.maxAttempts) {
+      job.status = 'failed'
+      return 'failed-terminal'
+    }
+    job.status = 'pending'
+    job.runAtMs = MODEL_NOW_MS + NEVER_DUE_MS
+    return 'retry-scheduled'
+  }
 }
