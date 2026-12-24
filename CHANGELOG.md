@@ -19,6 +19,11 @@ called out under **BREAKING** below.
 - `import durabl from 'durabl/eslint'` has the correct type under `nodenext` module resolution. Each entry point now ships separate types for `import` and `require`. If your TypeScript project passes durabl objects between ESM and CommonJS files, import durabl from one format, or it no longer compiles.
 - The quickstart example runs again: it no longer calls the removed `ctx.complete()`, and it exits non-zero if its jobs do not complete.
 - `shutdown()` waits, inside its timeout, for claims already sent to the backend and releases any job they return. Before, it could resolve first, and a host that then closed its Mongo client left the job `active` with an attempt spent until the reaper ran.
+- A job enqueued while a worker's claim was coming back empty is picked up at once. Before, it could wait for the next poll, up to 60s with change streams on.
+- With change streams on, a worker claims jobs that were already waiting as soon as its processor registers, and again when the stream opens. Before, they could wait up to 60s. An `onJobAvailable` listener now also gets the empty-string catch-up type on the first open, not only on a reconnect.
+- When a claim started by an enqueue or a change-stream event fails, the worker retries after the error backoff (1s at first). Before, it waited for the next poll.
+- After a database outage, an idle worker returns to its normal poll interval as soon as a claim gets an answer. Before, it kept the outage backoff, up to 60s, until it claimed a job. A burst of failed claims now counts as one failure when the backoff grows.
+- After a change stream reconnects, each processor fills all its free slots. Before, it started one job.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.

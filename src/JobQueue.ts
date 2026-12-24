@@ -34,10 +34,13 @@ import type {
 
 type InlineSlotWaiter = (acquired: boolean) => void
 
-/** An in-flight {@link JobQueue.sleep}, tracked so shutdown can cancel it. */
+/** A parked poll loop, tracked so a wake-up or a shutdown can cut it short. */
 interface PendingSleep {
-  timer?: ReturnType<typeof setTimeout>
-  resolve: () => void
+  timer: ReturnType<typeof setTimeout>
+  /** When the sleep ends by itself, epoch ms. */
+  dueAt: number
+  /** `true`: claim now. `false`: only work out a new wait. */
+  resolve: (claimNow: boolean) => void
 }
 
 interface ReaperLoop {
@@ -49,9 +52,21 @@ interface ProcessorState {
   handler: JobHandler<unknown>
   config: Required<ProcessorConfig>
   running: boolean
+  /** Slots in use, by a running job or by a claim in flight. */
   activeCount: number
+  /** The part of `activeCount` that is claims in flight. */
+  claiming: number
+  /**
+   * A wake is still unanswered: it found every slot in use while a claim was
+   * in flight, or its own claim threw. A claim already in flight may have read
+   * the queue before the job existed, so its answer does not count: claim
+   * again. A claim that starts later takes the wake over and clears this.
+   */
+  rescan: boolean
+  /** The poll loop's current sleep, or null while the loop is claiming. */
+  sleep: PendingSleep | null
   inlineSlotWaiters: InlineSlotWaiter[]
-  /** Current backoff delay after errors (resets on success) */
+  /** Current backoff delay after errors (resets when the backend answers). */
   backoffMs: number
   /** Consecutive claim failures (resets on any successful claim call). */
   claimFailures: number
@@ -170,8 +185,6 @@ export class JobQueue {
   private reaper: ReaperLoop | null = null
   /** A stopped loop can still own a backend call until that call settles. */
   private reaperSweep: Promise<number | null> | null = null
-  /** Poll-loop sleeps currently parked; cleared by {@link shutdown}. */
-  private pendingSleeps: Set<PendingSleep> = new Set()
   /** In-flight drain started by {@link installSignalHandlers}, if any. */
   private signalDrain: Promise<void> | null = null
   /** Claims currently owned by queue-managed handler execution. */
@@ -293,6 +306,9 @@ export class JobQueue {
       },
       running: true,
       activeCount: 0,
+      claiming: 0,
+      rescan: false,
+      sleep: null,
       backoffMs: 0,
       claimFailures: 0,
       inlineSlotWaiters: [],
@@ -333,24 +349,31 @@ export class JobQueue {
    * enqueue, after job completion, and on push notifications.
    *
    * Empty-string `type` is a catch-up sentinel used by push backends (e.g.
-   * `MongoChangeStreamWatcher` after a reconnect): "any processor may have
-   * missed a job — try them all". Without it, reconnect pickup latency
-   * would fall back to the safety-net poll.
+   * `MongoChangeStreamWatcher` when it opens a stream): "any processor may
+   * have missed any number of jobs — fill them all". Without it, reconnect
+   * pickup latency would fall back to the safety-net poll.
    */
   private tryProcessNext(type: string): void {
     if (this.isShuttingDown) return
     if (type === '') {
       for (const state of this.processors.values()) {
-        if (state.running && state.activeCount < state.config.concurrency) {
-          void this.claimAndProcess(state)
-        }
+        void this.fillSlots(state)
       }
       return
     }
     const state = this.processors.get(type)
     if (!state || !state.running) return
-    if (state.activeCount >= state.config.concurrency) return
     void this.claimAndProcess(state)
+  }
+
+  /**
+   * Claim until every slot is in use or the queue is empty. claimAndProcess
+   * returns false in both cases, and also when a claim throws.
+   */
+  private async fillSlots(state: ProcessorState, isPoll = false): Promise<void> {
+    while (state.running && !this.isShuttingDown) {
+      if (!(await this.claimAndProcess(state, isPoll))) return
+    }
   }
 
   /**
@@ -366,47 +389,79 @@ export class JobQueue {
    * stops two workers taking the *same* job — it can't bound one instance's
    * own concurrency.
    *
+   * A wake that finds every slot in use is remembered in `rescan` while a claim
+   * is in flight. When the slots all hold running jobs there is nothing to
+   * remember: each job claims again as it finishes.
+   *
+   * @param isPoll the poll loop made this claim. Only its failures lengthen the
+   *   backoff, so a burst of failed wakes counts as one failure.
    * @returns `true` if a job was claimed and handed to `processJob`.
    */
-  private async claimAndProcess(state: ProcessorState): Promise<boolean> {
-    if (state.activeCount >= state.config.concurrency) return false
+  private async claimAndProcess(
+    state: ProcessorState,
+    isPoll = false,
+  ): Promise<boolean> {
+    if (state.activeCount >= state.config.concurrency) {
+      state.rescan = state.claiming > 0
+      return false
+    }
 
     // Reserve the slot now, before any await, so concurrent callers see it.
     state.activeCount++
+    state.claiming++
+    const takesOverWake = state.rescan
+    state.rescan = false
     const claimHandled = this.holdForClaim()
+    let job: Job | null
     try {
-      const job = await this.backend.claimNext(state.type)
-      // The backend answered, so the failure streak is over.
-      state.claimFailures = 0
-      if (!job) {
-        state.activeCount--
-        return false
-      }
-      // Reset backoff on successful claim. processJob's finally releases the
-      // slot we reserved above. It runs before claimHandled(): shutdown must
-      // always see either the claim or the run.
-      state.backoffMs = 0
-      void this.processJob(state, job)
-      return true
+      job = await this.backend.claimNext(state.type)
+      // Hand over before claimHandled(): shutdown must always see either the
+      // claim or the run. processJob's finally releases the slot.
+      if (job) void this.processJob(state, job)
+      else state.activeCount--
     } catch (err) {
       state.activeCount--
-      // Log and apply exponential backoff. The retry makes a single failure a
-      // warn; only a sustained streak escalates to error.
-      state.claimFailures++
-      const level =
-        state.claimFailures === ESCALATE_AFTER_FAILURES ? 'error' : 'warn'
-      this.log[level](
-        { err, type: state.type, failures: state.claimFailures },
-        'error claiming next job',
-      )
-      state.backoffMs = Math.min(
-        MAX_BACKOFF_MS,
-        Math.max(MIN_BACKOFF_MS, state.backoffMs * 2 || MIN_BACKOFF_MS),
-      )
+      this.backOffAfterClaimError(state, err, isPoll)
       return false
     } finally {
+      state.claiming--
       claimHandled()
     }
+
+    // The backend answered, with or without a job, so the outage is over.
+    state.claimFailures = 0
+    if (state.backoffMs > 0) {
+      state.backoffMs = 0
+      this.pollWithin(state, state.config.pollInterval)
+    }
+    // Several wakes may share the one flag, so a job found for it can have
+    // others behind it.
+    if (state.rescan || (takesOverWake && job)) void this.fillSlots(state)
+    return job !== null
+  }
+
+  /**
+   * Log a failed claim and arm its retry. The retry makes a single failure a
+   * warn; only a sustained streak escalates to error.
+   */
+  private backOffAfterClaimError(
+    state: ProcessorState,
+    err: unknown,
+    isPoll: boolean,
+  ): void {
+    state.claimFailures++
+    const level =
+      state.claimFailures === ESCALATE_AFTER_FAILURES ? 'error' : 'warn'
+    this.log[level](
+      { err, type: state.type, failures: state.claimFailures },
+      'error claiming next job',
+    )
+    if (state.backoffMs === 0) state.backoffMs = MIN_BACKOFF_MS
+    else if (isPoll) {
+      state.backoffMs = Math.min(MAX_BACKOFF_MS, state.backoffMs * 2)
+    }
+    state.rescan = true
+    this.pollWithin(state, state.backoffMs)
   }
 
   /** Get queue statistics. */
@@ -539,7 +594,7 @@ export class JobQueue {
     // Loops already asleep for up to 60s: wake them so the new interval
     // takes effect now, not after the old sleep expires. Each loop re-reads
     // its config on the next iteration.
-    this.cancelPendingSleeps()
+    this.wakePollLoops()
   }
 
   /**
@@ -743,7 +798,7 @@ export class JobQueue {
       state.running = false
       this.cancelInlineSlotWaiters(state)
     }
-    this.cancelPendingSleeps()
+    this.wakePollLoops()
 
     const graceMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0
     await this.waitWithin(this.workSettled(), graceMs)
@@ -883,19 +938,18 @@ export class JobQueue {
    * Includes error handling with exponential backoff.
    */
   private async startProcessorLoop(state: ProcessorState): Promise<void> {
+    // The first poll is 60s away under push, and the stream only reports new
+    // jobs. Claim what was already waiting now.
+    if (this.unsubscribePush) await this.fillSlots(state, true)
+
     while (state.running && !this.isShuttingDown) {
       // Wait for poll interval (or backoff if in error state)
-      const waitTime = state.backoffMs || state.config.pollInterval
-      await this.sleep(waitTime)
-
-      // Fill up to the concurrency limit. claimAndProcess reserves slots
-      // synchronously and returns false once there's no job (or the cap is
-      // reached, or a claim errored — it sets backoff in that case), so this
-      // shares one race-free claim path with push/enqueue-driven pickup.
-      while (state.running && !this.isShuttingDown) {
-        const claimed = await this.claimAndProcess(state)
-        if (!claimed) break
-      }
+      const claimNow = await this.sleep(
+        state,
+        state.backoffMs || state.config.pollInterval,
+      )
+      if (!claimNow) continue
+      await this.fillSlots(state, true)
     }
   }
 
@@ -1399,33 +1453,51 @@ export class JobQueue {
   }
 
   /**
-   * Sleep that shutdown can cut short.
+   * Park a poll loop. Resolves `true` when the loop must claim, or `false` when
+   * {@link pollWithin} wants the loop to work out a shorter wait.
    *
    * The poll loops park here for a full `pollInterval` between sweeps — 60s
    * when push is active. A plain `setTimeout` left `shutdown()` resolving
    * while an armed timer still held the event loop open, so a process that
    * awaited a graceful shutdown sat there for up to a minute before exiting.
-   * Registering the timer lets {@link cancelPendingSleeps} clear it and wake
-   * the loop, which then sees the shutdown flag and returns.
+   * Keeping the timer on the processor lets {@link wakePollLoops} clear it and
+   * wake the loop, which then sees the shutdown flag and returns.
    */
-  private sleep(ms: number): Promise<void> {
+  private sleep(state: ProcessorState, ms: number): Promise<boolean> {
     return new Promise((resolve) => {
-      const entry: PendingSleep = { resolve }
-      entry.timer = setTimeout(() => {
-        this.pendingSleeps.delete(entry)
-        resolve()
-      }, ms)
-      this.pendingSleeps.add(entry)
+      state.sleep = {
+        dueAt: Date.now() + ms,
+        resolve,
+        timer: setTimeout(() => {
+          state.sleep = null
+          resolve(true)
+        }, ms),
+      }
     })
   }
 
-  /** Wake every parked poll loop at once. Each re-checks its run flags and exits. */
-  private cancelPendingSleeps(): void {
-    for (const entry of this.pendingSleeps) {
-      if (entry.timer) clearTimeout(entry.timer)
-      entry.resolve()
+  /** End a processor's sleep early, if its loop is asleep. */
+  private endSleep(state: ProcessorState, claimNow: boolean): void {
+    if (!state.sleep) return
+    clearTimeout(state.sleep.timer)
+    state.sleep.resolve(claimNow)
+    state.sleep = null
+  }
+
+  /**
+   * Make a parked poll loop claim within `ms`, which must be the wait the loop
+   * would now choose for itself. Only ever shortens a sleep, so repeated
+   * failures cannot postpone a retry.
+   */
+  private pollWithin(state: ProcessorState, ms: number): void {
+    if (state.sleep && state.sleep.dueAt > Date.now() + ms) {
+      this.endSleep(state, false)
     }
-    this.pendingSleeps.clear()
+  }
+
+  /** Wake every parked poll loop at once. Each re-checks its run flags. */
+  private wakePollLoops(): void {
+    for (const state of this.processors.values()) this.endSleep(state, true)
   }
 }
 

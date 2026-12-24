@@ -3,11 +3,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { withMongoTrace } from './mongo-trace.mjs'
 
 export default function trace() {
+  let nudges = 0
   return withMongoTrace(async (queue, collection, db) => {
     const watcher = queue.watcher
     const streams = [watcher.stream]
-    let nudges = 0
-    queue.onJobAvailable(type => { if (type === '') nudges++ })
     const state = () => ({
       generation: streams.length,
       stream: streams.indexOf(watcher.stream) + 1,
@@ -37,5 +36,8 @@ export default function trace() {
     await queue.shutdown()
     events.push({ action: 'Stop', state: state() })
     return events
-  }, { useChangeStreams: true })
+  }, { useChangeStreams: true }, queue => {
+    // Subscribed before startup, so the first open is counted too.
+    queue.onJobAvailable(type => { if (type === '') nudges++ })
+  })
 }

@@ -228,7 +228,8 @@ describe('MongoJobQueue change streams', () => {
       let notifiedType: string | null = null
       const waitForEvent = new Promise<string>((resolve) => {
         concurrentBackend.onJobAvailable((type: string) => {
-          if (type.startsWith('__')) return // skip probe events
+          // Skip probe events and the catch-up sentinel from the first open.
+          if (type === '' || type.startsWith('__')) return
           notifiedType = type
           resolve(type)
         })
