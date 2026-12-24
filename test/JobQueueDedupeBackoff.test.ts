@@ -8,15 +8,18 @@
  * delay toward 60s for every key of that type.
  *
  * The backend-level fix is covered in MongoJobQueueDedupeClaim.test.ts. These
- * tests pin the contract at this layer, so that a future backend which surfaces
- * dedupe contention as a throw cannot quietly reintroduce the stall, and so that
+ * tests pin it at this layer: a contended key does not stall the processor, and
  * genuine backend failures still back off.
  */
 import { describe, expect, it, vi } from 'vitest'
 
 import type { IJobQueueBackend } from '../src/backends/IJobQueueBackend'
+import { MongoJobQueue } from '../src/backends/MongoJobQueue'
 import { JobQueue } from '../src/JobQueue'
-import type { Job, JobHandle, QueueStats } from '../src/types'
+import type { JobHandle, QueueStats } from '../src/types'
+
+import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
+import { waitUntil } from './waitUntil'
 
 /**
  * Read the private backoff for a processor. Kept in one helper so a rename of
@@ -62,17 +65,36 @@ const silent = {
 }
 
 describe('JobQueue: dedupe contention must not trip processor backoff', () => {
-  it('stays at zero backoff when claimNext reports nothing claimable', async () => {
-    // A correct backend returns null for "everything claimable is blocked".
-    const claimNext = vi.fn().mockResolvedValue(null as Job | null)
-    const queue = new JobQueue(makeBackend(claimNext), silent)
+  it('runs a free key while another key is contended', async () => {
+    const { db } = await getMongo()
+    const backend = new MongoJobQueue({
+      db,
+      collectionName: uniqueCollectionName('backoff_jobs'),
+    })
+    await backend.startup()
+    // An active run with a queued follower: claiming the follower collides
+    // with the dedupe index, and it sorts ahead of the free job.
+    const contended = { dedupeKey: 'busy', dedupeScope: 'pending' } as const
+    await backend.claimOrEnqueue('sync', {}, contended)
+    await backend.enqueue('sync', { key: 'busy' }, contended)
+    await backend.enqueue('sync', { key: 'free' }, { dedupeKey: 'free' })
 
-    queue.process('sync', async () => {}, { pollInterval: 10 })
-    await new Promise((r) => setTimeout(r, 60))
+    const ran: string[] = []
+    const queue = new JobQueue(backend, silent)
+    queue.process<{ key: string }>(
+      'sync',
+      async (job) => void ran.push(job.data.key),
+      { pollInterval: 10 },
+    )
 
-    expect(getBackoff(queue, 'sync')).toBe(0)
-    expect(claimNext).toHaveBeenCalled()
-    await queue.shutdown(100)
+    try {
+      await waitUntil(() => ran.length > 0, 10_000)
+      expect(ran).toEqual(['free'])
+    } finally {
+      await queue.shutdown(100)
+      await backend.getCollection().drop()
+      await closeMongo()
+    }
   })
 
   it('does back off when claimNext fails for a real reason', async () => {
