@@ -267,16 +267,26 @@ per-claim nonce makes the fence explicit and robust by construction.
 - If a record with the same `seq` but a different `name` exists, throw
   `NondeterminismError`.
 - If the job is no longer `active` or the `claimToken` no longer matches, return
-  `'lease-lost'`. The Orchestrator throws a normal retryable error and does not
-  call `completeClaimed()`, so stale workers cannot finish a recovered job.
+  `'lease-lost'`. The run stops with no terminal write: the wrapper hands the
+  job off to `JobQueue`, which reports `lease-lost` and neither completes nor
+  fails it.
 
-Final completion uses the same fence. The wrapper calls
-`completeClaimed(job.id, job.claimToken)` rather than bare
-`ctx.complete()`. If that returns `'lease-lost'`, the wrapper throws a normal
-retryable error. This prevents a stale worker from completing a job the reaper
-already returned to `pending` and another attempt may be running. On resume the
-journaled steps all skip, so a re-run after a lost final complete re-executes only
-the completion write, not the work.
+A lost lease also aborts `octx.signal`. If the body returns normally, the wrapper
+checks that signal, so a body that swallows the error is still not a success. If
+the body throws an error of its own, there is no handoff. `JobQueue` tries the
+fenced `fail()`, which cannot change a job that is already terminal.
+
+Final completion is fenced by the `claimToken`. When the wrapper returns,
+`JobQueue` calls `complete(job.id, job.claimToken)`. If that returns
+`'lease-lost'`, the run stops. This prevents a stale worker from completing a job
+the reaper already returned to `pending` and another attempt may be running. On
+resume the journaled steps all skip, so a re-run after a lost final complete
+re-executes only the completion write, not the work.
+
+This fence is looser than the one on `appendStep`. `complete()` also accepts a
+`failed` job that still holds the token, so a run that really finished wins over a
+reaper that gave up on it. As a result, a run that never learns its job was failed
+can still complete it, even if an operator failed that job on purpose.
 
 ### 3.7 Future operator introspection + manual resume (R9, D4)
 

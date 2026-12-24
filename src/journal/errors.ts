@@ -31,6 +31,21 @@ export class LeaseLostError extends Error {
 }
 
 /**
+ * Internal: the orchestrator wrapper throws this to tell `JobQueue` that the
+ * run lost its lease, so it must stop with no terminal write.
+ * A normal return would mean "finished" and complete the job.
+ *
+ * GOTCHA: do not match on {@link LeaseLostError} instead. It is public, so a
+ * handler can leak one that belongs to a different job.
+ */
+export class LeaseHandoff extends Error {
+  constructor(cause: LeaseLostError) {
+    super(cause.message, { cause })
+    this.name = 'LeaseHandoff'
+  }
+}
+
+/**
  * A resumed orchestrator called `step()` at a sequence whose journaled record
  * has a different name — the control path diverged from the recorded run.
  * Fatal (retrying re-runs the same divergent code → same error). §6.

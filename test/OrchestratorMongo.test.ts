@@ -10,9 +10,18 @@ import type { Collection, Db } from 'mongodb'
 
 import { MongoJobQueue } from '../src/backends/MongoJobQueue'
 import { JobQueue } from '../src/JobQueue'
-import { JournalTooLarge, NondeterminismError } from '../src/journal/errors'
+import {
+  JournalTooLarge,
+  LeaseLostError,
+  NondeterminismError,
+} from '../src/journal/errors'
+import type { Logger } from '../src/logger'
 import { Orchestrator } from '../src/orchestrator/Orchestrator'
-import type { JobDoc, StepRecord } from '../src/types'
+import type {
+  OrchestratorConfig,
+  OrchestratorContext,
+} from '../src/orchestrator/types'
+import type { JobDoc, JobEvent, StepRecord } from '../src/types'
 
 import { closeMongo, getMongo, uniqueCollectionName } from './mongoHelper'
 import { silentLogger } from './testLogger'
@@ -364,6 +373,235 @@ describe('Orchestrator durability (Mongo)', () => {
     const id = (await queue.enqueue('slow', {}, fastEnqueue)) as string
     await waitUntil(async () => (await statusOf(id)) === 'completed', 8000)
     expect(reaped).toBe(false) // heartbeat kept the lease alive
+  })
+
+  // Regression (du-6uy): the wrapper returned normally on a lost lease, and
+  // JobQueue reads a normal return as success. `complete(token)` also matches a
+  // failed job that still holds the token, so a half-run orchestration was
+  // recorded as completed, with its failReason erased.
+  describe('a job failed while a step is in flight', () => {
+    type Interrupt = () => Promise<unknown>
+    type Body = (
+      octx: OrchestratorContext,
+      interrupt: Interrupt,
+      ran: string[],
+    ) => Promise<void>
+
+    const twoSteps: Body = async (octx, interrupt, ran) => {
+      await octx.step('charge', async () => {
+        ran.push('charge')
+        await interrupt()
+      })
+      await octx.step('ship', async () => {
+        ran.push('ship')
+      })
+    }
+
+    /** Rebuild the queue so a test can see its events and error logs. */
+    const observeQueue = () => {
+      const events: JobEvent[] = []
+      const errors: string[] = []
+      const log: Logger = {
+        ...silentLogger,
+        error: (_obj: unknown, msg?: string) => {
+          errors.push(String(msg))
+        },
+        child: () => log,
+      }
+      queue = new JobQueue(backend, log, { onJobEvent: (e) => events.push(e) })
+      orch = new Orchestrator(queue, log)
+      return { events, errors }
+    }
+
+    const runInterrupted = async (
+      interrupt: (id: string) => Promise<unknown>,
+      body: Body = twoSteps,
+      config: OrchestratorConfig = fast,
+    ) => {
+      const ran: string[] = []
+      const { events, errors } = observeQueue()
+      orch.define(
+        'order',
+        (job, octx) => body(octx, () => interrupt(job.id), ran),
+        config,
+      )
+      const id = (await queue.enqueue('order', {}, { maxAttempts: 1 })) as string
+      // `completed` is the bug, `lease-lost` is the fix. Both end the run.
+      await waitUntil(() =>
+        events.some((e) => e.kind === 'completed' || e.kind === 'lease-lost'),
+      )
+      await queue.shutdown(2000) // settles the run before we read the job
+      const doc = await collection.findOne({ _id: id })
+      return { ran, events: events.map((e) => e.kind), errors, doc }
+    }
+
+    it('stays failed when an operator fails it without a token', async () => {
+      const { ran, events, errors, doc } = await runInterrupted((id) =>
+        backend.failFatal(id, 'cancelled by operator'),
+      )
+
+      expect(doc?.status).toBe('failed')
+      expect(doc?.failReason).toBe('cancelled by operator')
+      expect(ran).toEqual(['charge'])
+      // A handoff, not a second failure.
+      expect(events).toEqual(['claimed', 'lease-lost'])
+      expect(errors).toEqual([])
+    })
+
+    it('stays failed when the reaper gives up on its last attempt', async () => {
+      const { ran, events, doc } = await runInterrupted(async (id) => {
+        await collection.updateOne(
+          { _id: id },
+          { $set: { claimedAt: new Date(0) } },
+        )
+        expect(await backend.recoverStuckJobs(60_000)).toBe(1)
+      })
+
+      expect(doc?.status).toBe('failed')
+      expect(doc?.failureKind).toBe('stalled')
+      expect(ran).toEqual(['charge'])
+      expect(events).toEqual(['claimed', 'lease-lost'])
+    })
+
+    const cancel = (id: string) => backend.failFatal(id, 'cancelled by operator')
+
+    // The body returns normally in the next two, so no error reaches the
+    // wrapper. It must look at the lease, not only at what the body threw.
+    it('stays failed when the body sees the lost lease and returns', async () => {
+      const { events, doc } = await runInterrupted(
+        cancel,
+        async (octx, interrupt) => {
+          await interrupt()
+          if ((await octx.heartbeat()) === 'lease-lost') return
+          await octx.step('ship', async () => {})
+        },
+      )
+
+      expect(doc?.status).toBe('failed')
+      expect(doc?.failReason).toBe('cancelled by operator')
+      expect(events).toEqual(['claimed', 'lease-lost'])
+    })
+
+    it('stays failed when the body collects step errors with allSettled', async () => {
+      const { events, doc } = await runInterrupted(
+        cancel,
+        async (octx, interrupt) => {
+          await Promise.allSettled([octx.step('charge', interrupt)])
+        },
+      )
+
+      expect(doc?.status).toBe('failed')
+      expect(doc?.failReason).toBe('cancelled by operator')
+      expect(events).toEqual(['claimed', 'lease-lost'])
+    })
+
+    it('stops sibling branches before their next side effect', async () => {
+      const { ran } = await runInterrupted(
+        cancel,
+        async (octx, interrupt, sideEffects) => {
+          const charge = octx.step('charge', interrupt)
+          const ship = charge
+            .catch(() => {})
+            .then(() =>
+              octx.step('ship', async () => {
+                sideEffects.push('ship')
+              }),
+            )
+          await Promise.allSettled([charge, ship])
+        },
+      )
+
+      expect(ran).toEqual([])
+    })
+
+    // now() and uuid() write a bootstrap record in the background. Here it is
+    // the only write that can find the lease gone.
+    it('stays failed when only the now() record finds the lease gone', async () => {
+      const { events, errors, doc } = await runInterrupted(
+        cancel,
+        async (octx, interrupt) => {
+          await interrupt()
+          octx.now()
+        },
+      )
+
+      expect(doc?.status).toBe('failed')
+      expect(events).toEqual(['claimed', 'lease-lost'])
+      expect(errors).toEqual([])
+    })
+
+    it('reports the loss once when the heartbeat finds it before the step does', async () => {
+      const { events, doc } = await runInterrupted(
+        cancel,
+        async (octx, interrupt) => {
+          await octx.step('charge', async () => {
+            await interrupt()
+            await waitUntil(() => octx.signal.aborted) // the queue heartbeat
+          })
+        },
+        { ...fast, heartbeatIntervalMs: 50 },
+      )
+
+      expect(doc?.status).toBe('failed')
+      expect(events).toEqual(['claimed', 'lease-lost'])
+    })
+
+    // Shutdown releases the job, so the late step append finds the lease gone.
+    // That is a clean handoff, not a handler failure to alert on.
+    it('logs no error when a step outlives the shutdown grace period', async () => {
+      const { events, errors } = observeQueue()
+      let started = false
+      let finishStep!: () => void
+      const stepWork = new Promise<void>((resolve) => {
+        finishStep = resolve
+      })
+      let bodySettled = false
+      orch.define(
+        'slow',
+        async (_job, octx) => {
+          try {
+            await octx.step('charge', () => {
+              started = true
+              return stepWork
+            })
+          } finally {
+            bodySettled = true
+          }
+        },
+        fast,
+      )
+      const id = (await queue.enqueue('slow', {})) as string
+      await waitUntil(() => started)
+      await queue.shutdown(50)
+      finishStep()
+      await waitUntil(() => bodySettled)
+      await new Promise((resolve) => setTimeout(resolve, 50)) // let the run log
+
+      expect(await statusOf(id)).toBe('pending')
+      expect(events.map((e) => e.kind)).toEqual(['claimed', 'shutdown-released'])
+      expect(errors).toEqual([])
+    })
+
+    // LeaseLostError is public, so a step can leak one from another job (a
+    // nested runClaimed, for example). This run still holds its own lease, so
+    // it must fail and retry, not sit `active` until the reaper finds it.
+    it('retries when a step throws a LeaseLostError from another job', async () => {
+      const attempts: number[] = []
+      orch.define(
+        'outer',
+        async (job, octx) => {
+          attempts.push(job.attempt)
+          await octx.step('nested', async () => {
+            if (job.attempt === 1) throw new LeaseLostError('heartbeat')
+          })
+        },
+        fast,
+      )
+      const id = (await queue.enqueue('outer', {}, fastEnqueue)) as string
+      await waitUntil(async () => (await statusOf(id)) === 'completed')
+
+      expect(attempts).toEqual([1, 2])
+    })
   })
 
   it('rejects a visibilityTimeoutMs override looser than the reaper timeout', () => {
