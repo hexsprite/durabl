@@ -12,7 +12,7 @@ called out under `### BREAKING` in the CHANGELOG.
 1. Run the gates locally:
 
    ```bash
-   npm run typecheck && npm run lint && npm test && npm run build
+   npm run typecheck && npm run lint && npm test && npm run check:package
    ```
 
 2. Edit `CHANGELOG.md`. Move the `## [Unreleased]` entries under a new
