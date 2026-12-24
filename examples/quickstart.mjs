@@ -4,6 +4,7 @@
  *   MONGO_URL="mongodb://localhost:27017/?replicaSet=rs0" node examples/quickstart.mjs
  *
  * Shows the whole loop: connect, register a processor, enqueue, drain, exit.
+ * Exits non-zero if the jobs do not complete.
  * Deliberately small — the interesting parts are the two lines most first-time
  * users leave out, marked below.
  */
@@ -23,10 +24,14 @@ const backend = new MongoJobQueue({
 })
 await backend.startup() // creates indexes
 
+const completed = new Set()
 const queue = new JobQueue(backend, undefined, {
   // Optional: lifecycle events for metrics. Logs are for humans, this is for
   // counters.
-  onJobEvent: (e) => console.log('[event]', e.kind, e.jobId ?? ''),
+  onJobEvent: (e) => {
+    console.log('[event]', e.kind, e.jobId ?? '')
+    if (e.kind === 'completed') completed.add(e.jobId)
+  },
 })
 
 // (1) Run the reaper somewhere. Without it, a job whose worker dies stays
@@ -41,22 +46,38 @@ queue.installSignalHandlers({ timeoutMs: 10_000 })
 
 queue.process(
   'greet',
-  async (job, ctx) => {
+  async (job) => {
     console.log(`hello, ${job.data.name}`)
-    await ctx.complete() // required — see README
+    // Returning completes the job. Throwing retries it with backoff.
   },
   { concurrency: 2 },
 )
 
 // dedupeKey makes this idempotent: run the script twice, one greeting per name
 // while the first is still pending.
-await queue.enqueue('greet', { name: 'world' }, { dedupeKey: 'greet:world' })
-await queue.enqueue('greet', { name: 'again' }, { dedupeKey: 'greet:again' })
+// `enqueue` returns null when dedupe finds the job already waiting.
+const enqueued = [
+  await queue.enqueue('greet', { name: 'world' }, { dedupeKey: 'greet:world' }),
+  await queue.enqueue('greet', { name: 'again' }, { dedupeKey: 'greet:again' }),
+].filter(Boolean)
 
-// Give the processor a moment, then report backlog age — the metric worth
-// alerting on, because depth alone cannot tell healthy from stuck.
-await new Promise((r) => setTimeout(r, 500))
-console.log('stats:', await queue.getStats('greet'))
+// Wait for the backlog to drain, with a deadline. The stats also carry backlog
+// age — the metric worth alerting on, because depth alone cannot tell healthy
+// from stuck.
+const deadline = Date.now() + 10_000
+let stats
+let drained = false
+while (!drained && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 100))
+  stats = await queue.getStats('greet')
+  drained =
+    stats.pending + stats.active === 0 && enqueued.every((id) => completed.has(id))
+}
+console.log('stats:', stats)
+if (!drained) {
+  console.error('the jobs did not complete within 10s')
+  process.exitCode = 1
+}
 
 await queue.shutdown()
 await client.close()
