@@ -216,6 +216,8 @@ export class MongoJobQueue implements IJobQueueBackend {
   private maxLogEntries: number
   private maxLogMessageBytes: number
   private watcher: MongoChangeStreamWatcher | null = null
+  /** The stream open in progress, shared by concurrent startup() calls. */
+  private watcherStart: Promise<void> | null = null
   /** Buffer listeners subscribed before startup() so they get attached. */
   private pendingListeners: Set<JobAvailableListener> = new Set()
   /** Prevents startup() from assigning a watcher after shutdown() has run. */
@@ -258,6 +260,15 @@ export class MongoJobQueue implements IJobQueueBackend {
     if (this.shuttingDown) this.clock.stop()
     await createJobIndexes(this.collection)
     if (!this.useChangeStreams) return
+    this.watcherStart ??= this.startWatcher().finally(() => {
+      this.watcherStart = null
+    })
+    await this.watcherStart
+  }
+
+  /** Open the stream once. JobQueues that share a backend each call startup(). */
+  private async startWatcher(): Promise<void> {
+    if (this.watcher || this.shuttingDown) return
     const watcher = new MongoChangeStreamWatcher(
       this.collection,
       this.db,
