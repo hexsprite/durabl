@@ -139,8 +139,8 @@ mirroring the existing `job.logs[]` pattern.
 
 - A step-result write is a single-document conditional append → **inherently
   atomic, zero transactions.** The job stays `active` for the whole run; status
-  only advances once at the end (`completeClaimed()`), already a separate
-  single-doc write.
+  only advances once at the end, when `JobQueue` calls `complete()`, already a
+  separate single-doc write.
 - **Tradeoff (accepted, but bounded — see §8.1):** step results accumulate
   against Mongo's 16MB BSON document cap **alongside `logs[]`** in the same
   document. This is a cumulative budget across the whole run, not a per-step or
@@ -165,27 +165,42 @@ The Orchestrator registers a normal `JobQueue.process()` handler. The registered
 handler is a wrapper:
 
 ```
-(job, ctx) => {
-  const octx = buildContext(job, ctx, await queue.readSteps(job.id))
-  const heart = startHeartbeat(queue, job, config) // §7: self-scheduling, awaited, caught
+// Orchestrator.makeWrapper, simplified
+async (job, ctx) => {                               // ctx is { signal, log }
+  const steps = await queue.readSteps(job.id)
+  const runController = new AbortController()       // aborts when ctx.signal aborts (§7.2)
+  const octx = buildContext({ journal: queue, job, claimToken, steps, runController, ... })
   try {
-    await withMaxDuration(                           // §7.3 orchestration-level cap
-      userOrchestratorFn(job, octx),                 // normal throw → processJob.fail()
-      config.maxDurationMs,
-    )
-    const done = await queue.completeClaimed(job.id, job.claimToken)
-    if (done === 'lease-lost') throw new Error('orchestrator lease lost')
+    await runBody(fn, job, octx, config.maxDurationMs, runController)  // §7.3 cap
+    await octx.flushBootstrap()                     // §4.1; a body error wins over a flush error
+    // A body can return normally after a lost lease. That is not success.
+    const { reason } = runController.signal
+    if (reason instanceof LeaseLostError) throw reason
   } catch (err) {
-    if (isFatalOrchestrationError(err)) {            // NonRetryable | NondeterminismError
-      await ctx.failFatal(err.message)               // | NonSerializableStepResult | JournalTooLarge
-      return
+    // Only this run's own lease counts: a step can leak another job's LeaseLostError.
+    const runEnded =
+      runController.signal.reason instanceof LeaseLostError || ctx.signal.aborted
+    if (err instanceof LeaseLostError && runEnded) {
+      throw new LeaseHandoff(err)                   // no terminal write (§3.6)
+    } else if (isFatalOrchestrationError(err)) {    // §5
+      throw new FatalJobError(err.message, { cause: err })
+    } else {
+      throw err                                     // retryable
     }
-    throw err
-  } finally {
-    heart.stop()
   }
 }
 ```
+
+The wrapper runs no heartbeat loop and writes no terminal state. `JobQueue` owns
+both, for orchestrators and plain handlers alike (`JobQueue.executeManaged`):
+
+- It heartbeats the claim while the wrapper runs (§7.2).
+- If the wrapper returns, it calls `complete(jobId, claimToken)`.
+- If the wrapper throws `LeaseHandoff`, it makes no terminal write. It emits
+  `lease-lost`, unless `ctx.signal` already aborted.
+- If the wrapper throws `FatalJobError`, it calls `failFatal`.
+- If the wrapper throws any other error, it calls `fail`, which retries or gives up.
+- If `ctx.signal` aborted first, it calls none of `complete`, `failFatal` and `fail`.
 
 All load-bearing machinery comes free: race-free `claimAndProcess` slot
 reservation, exponential backoff, `recoverStuckJobs` reaper, push/poll pickup,
@@ -211,11 +226,15 @@ interface IJobQueueBackend {
 ```
 
 - `MongoJobQueue` implements them durably (`appendStep` = single-doc conditional
-  append fenced on the claim token, `completeClaimed` = claim-token-only
-  completion; append also bumps `claimedAt` — see §7).
+  append fenced on the claim token; append also bumps `claimedAt` — see §7).
+- The Orchestrator does not call `completeClaimed`. `JobQueue` completes the run
+  with `complete(jobId, claimToken)` (§3.4). `assertJournalCapable` still requires
+  the method.
 - `DummyBackend` / `ImmediateBackend` implement in-memory versions so
   **orchestrator logic is unit-testable without Mongo** (preserves the core
-  invariant "job logic must never need Mongo to test").
+  invariant "job logic must never need Mongo to test"). Use `DummyBackend` for
+  orchestrators: `assertJournalCapable` rejects `ImmediateBackend`, because it
+  runs jobs inline during enqueue.
 - `JobQueue` gets thin passthroughs delegating to the backend, so `Orchestrator`
   depends only on `JobQueue` and never reaches around it. Passthrough throws
   `OrchestrationUnsupportedError` if the backend lacks the capability.
@@ -227,6 +246,7 @@ interface StepRecord {
   seq: number
   name: string
   result: unknown   // BSON-serializable (§8)
+  resultIsLiteral?: true   // result only looks like the void sentinel (§8)
   ts: Date
 }
 
@@ -330,7 +350,7 @@ orch.define<TData>(
   config?: ProcessorConfig & {
     heartbeatIntervalMs?: number
     visibilityTimeoutMs?: number   // defaults to the queue's reaper timeout (§7.1) — do not desync
-    stepTimeoutMs?: number         // per-step liveness cap (§7.2)
+    stepTimeoutMs?: number         // per-step liveness cap (§7.3)
     maxDurationMs?: number         // whole-orchestration cap (§7.3)
   },
 ): void
@@ -352,7 +372,9 @@ interface OrchestratorContext {
   uuid(label: string): string  // deterministic by label, stable across resume (NOT for secrets — §4.1)
 
   log(message: string): void
-  heartbeat(): Promise<void>   // escape hatch; claim-token-fenced auto-heartbeat (§7) already runs
+  // Escape hatch; JobQueue already heartbeats (§7.2). 'lease-lost' also aborts `signal`.
+  heartbeat(): Promise<HeartbeatClaimedResult>   // 'heartbeated' | 'lease-lost'
+  signal: AbortSignal   // aborts on lease loss, maxDurationMs, or queue shutdown
 }
 
 interface StepKeys {
@@ -376,8 +398,8 @@ bug: a forgotten `await` yields an always-truthy `Promise`, so
 `if (octx.now() > deadline)` takes the wrong branch with no error.
 
 v1 instead captures a **single bootstrap record** (`{ startedAt, seed }`,
-journaled once on the run's first use of `now`/`uuid`/`step`) and derives both
-helpers synchronously:
+journaled once on the run's first use of `now` or `uuid`) and derives both
+helpers synchronously. A run that uses neither writes no bootstrap record:
 
 - `now()` returns the frozen `startedAt` — the run's one logical "now," identical
   on every call and on every resume. (Need a *fresh* wall-clock reading mid-flow?
@@ -451,17 +473,18 @@ await queue.enqueue('restart-trial', { userId }, { dedupeKey: `restart-trial:${u
 - **Journal is append-on-success only.** A throwing step writes nothing → on
   resume it has no record → it re-runs. Only completed steps are journaled and
   skipped.
-- A normal step throw **propagates** out of the orchestrator fn → `processJob`
-  calls `backend.fail()` → existing jittered backoff → re-claim → resume.
+- A normal step throw **propagates** out of the orchestrator fn → `JobQueue`
+  calls `fail()` → existing jittered backoff → re-claim → resume.
   Job-level `maxAttempts` governs total attempts.
 - **Fatal sentinels → `failFatal`** (terminal, no retry): `NonRetryable`,
   `NondeterminismError` (§6), `NonSerializableStepResult` (§8), `JournalTooLarge`
-  (§8.1). The wrapper catches these, calls `ctx.failFatal(reason)`, logs
-  structured context, stops the heartbeat, and returns without rethrowing. A
-  fatal mid-flow leaves a half-applied external state by construction; v1 makes
-  that state explicit in logs, while richer `inspect` / `resume` tooling is a
-  follow-up (§3.7).
-- A **step timeout** (§7.2) is a normal throw (retryable) by default, so a
+  (§8.1), `InvalidStepTimeout` (§7.3), `OrchestrationUnsupportedError` (§3.5).
+  `isFatalOrchestrationError` holds the list. The wrapper logs the error and
+  throws `FatalJobError` with the original as its `cause`. `JobQueue` then calls
+  `failFatal`. A fatal mid-flow leaves a half-applied external state by
+  construction; v1 makes that state explicit in logs, while richer `inspect` /
+  `resume` tooling is a follow-up (§3.7).
+- A **step timeout** (§7.3) is a normal throw (retryable) by default, so a
   transient hang retries from resume rather than terminating the flow.
 - No per-step retry policy in v1 (deferred §10).
 
@@ -494,9 +517,9 @@ can make this safe, but that is deferred (§10).
 
 ## 7. Heartbeat / lease (Q8=A+C) — hardened
 
-`processJob` does not auto-heartbeat raw handlers. The Orchestrator wrapper does,
-so users never manage leases. Three corrections from the original draft (R1, R2,
-R3) make this safe instead of merely convenient.
+`JobQueue` heartbeats every managed run, plain handler or orchestrator, so users
+never manage leases. The Orchestrator only picks the interval. Three corrections
+from the original draft (R1, R2, R3) make this safe instead of merely convenient.
 
 ### 7.1 Single source of truth for the visibility timeout (R3)
 
@@ -522,24 +545,33 @@ The original `setInterval(ctx.heartbeat, …)` is a broken lease-renewer:
 (exactly when the DB is under load) stack up into overlapping concurrent writes,
 and a rejected heartbeat becomes an unhandled rejection with no retry.
 
-v1 uses a self-scheduling loop instead:
+`JobQueue` runs a self-scheduling loop instead. The wrapper has no loop of its
+own: `define()` passes `heartbeatIntervalMs` to `queue.process()`.
 
 ```
-function startHeartbeat(queue, job, config) {
-  let stopped = false
-  const tick = async () => {
-    if (stopped) return
-    try { await queue.heartbeatClaimed(job.id, job.claimToken) }
-    catch (err) { log.warn({ err, jobId: job.id }, 'heartbeat failed; will retry next tick') }
-    if (!stopped) timer = setTimeout(tick, config.heartbeatIntervalMs)
+// JobQueue.startManagedHeartbeat, simplified
+const beat = async () => {
+  if (run.writing) return schedule()           // a terminal write is in flight
+  const sentAt = Date.now()
+  try {
+    if ((await handle.heartbeat()) === 'lease-lost') return loseLease(run)
+    run.leaseDeadlineAt = sentAt + visibilityTimeoutMs
+    armDeadline()                              // calls loseLease(run) if it passes
+  } catch (err) {
+    log.warn({ err, jobId }, 'failed to heartbeat active job')
   }
-  let timer = setTimeout(tick, config.heartbeatIntervalMs)
-  return { stop() { stopped = true; clearTimeout(timer) } }
+  schedule()                                   // setTimeout(beat, heartbeatIntervalMs)
 }
 ```
 
-Never overlapping (next tick is scheduled only after the previous awaited),
-never an unhandled rejection, always re-armed.
+Never overlapping (the next beat is scheduled only after the previous one
+settles) and never an unhandled rejection. A beat that throws is logged, and the
+loop goes on.
+
+Two things in this loop end the run early. A `'lease-lost'` answer does. So does
+the local deadline: if no renewal is confirmed for a full `visibilityTimeoutMs`,
+the worker must assume that the reaper took the job. Both abort `ctx.signal`. The wrapper
+passes that abort on to `octx.signal`, so the body stops at its next `step()`.
 
 ### 7.3 Step timeout + max duration — auto-heartbeat must not defeat the reaper (R1)
 
@@ -565,8 +597,8 @@ Two caps restore liveness:
   Overrides must be positive and finite; an invalid value fails terminally with
   `InvalidStepTimeout` rather than disabling the cap or retrying unchanged code.
 - **`maxDurationMs`** (whole orchestration): a backstop wrapping the entire user
-  fn; on breach the wrapper stops, lets the heartbeat stop, and the job fails
-  retryably (or fatally if you set it to, via `NonRetryable`). Guards against a
+  fn; on breach the wrapper aborts `octx.signal` and throws
+  `MaxDurationExceeded`, so the job fails retryably. Guards against a
   pathological loop that keeps heartbeating across thousands of fast steps.
 
 ### 7.4 Progress bump on append (C)
@@ -591,9 +623,11 @@ path for long steps.
   its journal record, so it replays as data. An existing untagged record with
   that exact shape still replays as void. Only `undefined` nested inside returned
   objects remains invalid.
-- **Runtime guard:** `appendStep` runs a cheap EJSON/structured-clone roundtrip
-  check; on failure throws `NonSerializableStepResult` naming the step — before
-  it corrupts the journal.
+- **Runtime guard:** before the write, `appendStep` walks the result
+  (`assertSerializable`, called by `guardAppend`). It throws
+  `NonSerializableStepResult`, naming the step and the path, before the journal
+  is corrupted. The walk rejects every class instance except `Date`. That includes
+  `ObjectId` and `Buffer`, although BSON can store them. Return a string instead.
 
 ### 8.1 Cumulative size guard (R7)
 
@@ -794,6 +828,12 @@ subsequently shipped in Focuster PR #1026.
 ---
 
 ## Changelog
+
+### v1.2 — `JobQueue` owns the lease (durabl 0.3.0)
+
+Managed execution moved the heartbeat loop and the terminal writes out of the
+Orchestrator wrapper and into `JobQueue`. The build order (§11) and the v1.1
+entries below describe the design as it was before that. (§3.4, §5, §7)
 
 ### v1.1 — reliability + DX hardening pass
 
