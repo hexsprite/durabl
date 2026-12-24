@@ -49,6 +49,16 @@ function capturingLogger(warnings: unknown[] = []): CapturingLogger {
   }
 }
 
+function deferred() {
+  let resolve!: () => void
+  let reject!: (err: Error) => void
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
 describe('version gate', () => {
   let db: Db
   let collectionName: string
@@ -169,24 +179,255 @@ describe('version gate', () => {
   it('records the newest version when two boots race the compare-and-swap', async () => {
     const older = gateFor(OLD, 'sha-old')
     const newer = gateFor(NEW, 'sha-new')
-    let ran = 0
-    const hook = async () => {
-      ran += 1
-    }
-    older(hook)
-    newer(hook)
+    newer(async () => {})
 
-    // Neither sees the other's row, so both run; the record must still end up
-    // on the newer version regardless of which write lands last.
-    const [a, b] = await Promise.all([older.run(), newer.run()])
+    // The older boot runs or skips, depending on who claims first. The newer
+    // one always runs, and the record always ends on it.
+    const [, b] = await Promise.all([older.run(), newer.run()])
 
-    expect(a.ran).toBe(true)
     expect(b.ran).toBe(true)
-    expect(ran).toBe(2)
     const row = await collection.findOne({ _id: 'default' })
     expect(row?.version).toBe(NEW.getTime())
     expect(row?.revision).toBe('sha-new')
     expect(await collection.countDocuments()).toBe(1)
+  })
+
+  // du-6dw: the version was recorded only after the hooks, so an older process
+  // that booted while a newer one was still migrating passed the check and
+  // re-applied its older schema last.
+  describe('overlapping boots', () => {
+    /** Starts a gate whose hook stays open until `finish` or `fail`. */
+    async function startSlowBoot(version: number, revision?: string) {
+      const gate = gateFor(version, revision)
+      const entered = deferred()
+      const hook = deferred()
+      gate(async () => {
+        entered.resolve()
+        await hook.promise
+      })
+      const result = gate.run()
+      // Avoids an unhandled rejection before the test awaits the result.
+      result.catch(() => {})
+      await entered.promise
+      return { result, finish: hook.resolve, fail: hook.reject }
+    }
+
+    function countingGate(version: number, warnings: unknown[] = []) {
+      const gate = createVersionGate({
+        db,
+        collectionName,
+        version,
+        logger: capturingLogger(warnings),
+      })
+      const calls = { count: 0 }
+      gate(async () => {
+        calls.count += 1
+      })
+      return { gate, calls }
+    }
+
+    const recorded = () => collection.findOne({ _id: 'default' })
+
+    it('skips an older boot while newer hooks are still running', async () => {
+      await gateFor(1).run()
+      const v3 = await startSlowBoot(3)
+
+      const v2 = countingGate(2)
+      expect(await v2.gate.run()).toMatchObject({
+        ran: false,
+        previousVersion: 3,
+        hooksRun: 0,
+      })
+      expect(v2.calls.count).toBe(0)
+
+      v3.finish()
+      expect(await v3.result).toMatchObject({ ran: true, previousVersion: 1 })
+      expect((await recorded())?.version).toBe(3)
+    })
+
+    it.each([3, 4])(
+      'version %i still runs its hooks after version 3 died mid-hook',
+      async (version) => {
+        // The hook never settles, so version 3 never finishes or cleans up.
+        await startSlowBoot(3)
+
+        const next = countingGate(version)
+        expect((await next.gate.run()).ran).toBe(true)
+        expect(next.calls.count).toBe(1)
+        expect((await recorded())?.version).toBe(version)
+      },
+    )
+
+    it('stops an older boot before its next hook once a newer one starts', async () => {
+      const v2 = gateFor(2)
+      let laterHookRan = false
+      v2(async () => {
+        await gateFor(3).run()
+      })
+      v2(async () => {
+        laterHookRan = true
+      })
+
+      expect(await v2.run()).toMatchObject({ ran: false, hooksRun: 1 })
+      expect(laterHookRan).toBe(false)
+      expect((await recorded())?.version).toBe(3)
+    })
+
+    it('warns when a newer version starts during the last hook of an older boot', async () => {
+      const warnings: unknown[] = []
+      const v2 = createVersionGate({
+        db,
+        collectionName,
+        version: 2,
+        logger: capturingLogger(warnings),
+      })
+      v2(async () => {
+        await gateFor(3).run()
+      })
+
+      expect(await v2.run()).toMatchObject({ ran: true, hooksRun: 1 })
+      expect(warnings).toEqual([
+        expect.objectContaining({ version: 2, newerVersion: 3 }),
+      ])
+    })
+
+    it('puts the previous record back when a hook throws', async () => {
+      await gateFor(1, 'sha-1').run()
+      const before = await recorded()
+      const v3 = await startSlowBoot(3, 'sha-3')
+      v3.fail(new Error('migration blew up'))
+      await expect(v3.result).rejects.toThrow('migration blew up')
+
+      expect(await recorded()).toEqual(before)
+      // A rollback to version 2 can apply its own startup work.
+      expect((await countingGate(2).gate.run()).ran).toBe(true)
+    })
+
+    it('a failed boot does not take back a newer claim', async () => {
+      const v2 = await startSlowBoot(2)
+      await gateFor(3).run()
+      v2.fail(new Error('late failure'))
+      await expect(v2.result).rejects.toThrow('late failure')
+
+      expect((await recorded())?.version).toBe(3)
+    })
+
+    // A failed boot put the replaced record back even if a process at the same
+    // version had already finished. That erased the success, so an older
+    // process then ran its hooks last.
+    describe.each([
+      { before: 'an older record', seed: () => gateFor(1).run() },
+      { before: 'no record', seed: async () => undefined },
+    ])('two boots at one version over $before', ({ seed }) => {
+      async function expectOlderBootSkips(): Promise<void> {
+        const v2 = countingGate(2)
+        expect((await v2.gate.run()).ran).toBe(false)
+        expect(v2.calls.count).toBe(0)
+        expect((await recorded())?.version).toBe(3)
+      }
+
+      it('keeps the record of a twin that finished before the throw', async () => {
+        await seed()
+        const failing = await startSlowBoot(3)
+        expect((await countingGate(3).gate.run()).ran).toBe(true)
+        failing.fail(new Error('only here'))
+        await expect(failing.result).rejects.toThrow('only here')
+
+        await expectOlderBootSkips()
+      })
+
+      it('keeps the record while a twin still runs at the throw', async () => {
+        await seed()
+        const failing = await startSlowBoot(3)
+        const twin = await startSlowBoot(3)
+        failing.fail(new Error('only here'))
+        await expect(failing.result).rejects.toThrow('only here')
+
+        await expectOlderBootSkips()
+        twin.finish()
+        expect((await twin.result).ran).toBe(true)
+        await expectOlderBootSkips()
+      })
+
+      it('keeps the record when the twin that joined is the one that throws', async () => {
+        await seed()
+        const first = await startSlowBoot(3)
+        const joined = await startSlowBoot(3)
+        joined.fail(new Error('only here'))
+        await expect(joined.result).rejects.toThrow('only here')
+
+        await expectOlderBootSkips()
+        first.finish()
+        await first.result
+      })
+    })
+
+    it('still puts the record back when a later hook of a lone boot throws', async () => {
+      await gateFor(1).run()
+      const before = await recorded()
+      const v3 = gateFor(3)
+      v3(async () => {})
+      v3(async () => {
+        throw new Error('second hook')
+      })
+      await expect(v3.run()).rejects.toThrow('second hook')
+
+      expect(await recorded()).toEqual(before)
+    })
+
+    // The README lists these. The gate prefers a skipped rollback to an older
+    // hook that runs over newer work, and deleting the row is the way out.
+    it.each([
+      { name: 'two boots at one version overlap and both throw', other: 3 },
+      { name: 'two newer versions overlap and both throw', other: 4 },
+      { name: 'a boot dies mid-hook, then restarts and throws', other: null },
+    ])('locks out a rollback until the row is deleted: $name', async ({ other }) => {
+      await gateFor(1).run()
+      const first = await startSlowBoot(3)
+      const second = await startSlowBoot(other ?? 3)
+      for (const boot of other === null ? [second] : [first, second]) {
+        boot.fail(new Error('boom'))
+        await expect(boot.result).rejects.toThrow('boom')
+      }
+      expect((await countingGate(2).gate.run()).ran).toBe(false)
+
+      await collection.deleteOne({ _id: 'default' })
+      expect((await countingGate(2).gate.run()).ran).toBe(true)
+    })
+
+    // 0.6.2 wrote no claim marker, and only after its hooks had finished.
+    describe('a record written by 0.6.2', () => {
+      const legacy: VersionGateDoc = {
+        _id: 'default',
+        version: 3,
+        revision: 'sha-3',
+        updatedAt: new Date(0),
+      }
+      beforeEach(() => collection.insertOne({ ...legacy }))
+
+      it('skips an older boot', async () => {
+        expect((await countingGate(2).gate.run()).ran).toBe(false)
+        expect(await recorded()).toEqual(legacy)
+      })
+
+      it.each([3, 4])('survives a throwing hook at version %i', async (version) => {
+        const boot = await startSlowBoot(version)
+        boot.fail(new Error('boom'))
+        await expect(boot.result).rejects.toThrow('boom')
+        expect(await recorded()).toEqual(legacy)
+      })
+    })
+
+    it('reports a stored version it cannot compare', async () => {
+      await collection.insertOne({
+        _id: 'default',
+        version: new Date(1) as unknown as number,
+        updatedAt: new Date(),
+      })
+      const v2 = countingGate(2)
+      await expect(v2.gate.run()).rejects.toThrow(/gate "default".*number/)
+      expect(v2.calls.count).toBe(0)
+    })
   })
 
   it('never moves the record backward when the older boot writes last', async () => {
