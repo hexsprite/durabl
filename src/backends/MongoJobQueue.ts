@@ -234,9 +234,10 @@ export class MongoJobQueue implements IJobQueueBackend {
   }
 
   async startup(): Promise<void> {
-    // 'server' mode: measure the offset before any schedule write. Until then
-    // (or if it fails) the offset is zero: the local clock. Claims can come
-    // before startup(), so they wait for a measurement themselves.
+    // 'server' mode: measure the offset and keep it fresh. If that fails, the
+    // offset is zero: the local clock. Enqueues, claims, retries and reaper
+    // sweeps can come before startup(), so they wait for a measurement
+    // themselves.
     // 'local' mode: this is a no-op.
     await this.clock.start()
     if (this.shuttingDown) this.clock.stop()
@@ -321,6 +322,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     data: unknown,
     options: EnqueueOptions = {},
   ): Promise<string | null> {
+    await this.clock.measured()
     const now = this.clock.now()
     const dedupeScope: DedupeScope = options.dedupeScope ?? 'pending+active'
     const runAt = options.delay ? new Date(now.getTime() + options.delay) : now
@@ -1412,6 +1414,7 @@ export class MongoJobQueue implements IJobQueueBackend {
   }
 
   async retry(jobId: string): Promise<boolean> {
+    await this.clock.measured()
     try {
       // Atomic and all-or-nothing: a non-terminal job matches nothing and is
       // left untouched; a dedupe collision aborts the whole write.
@@ -1542,6 +1545,7 @@ export class MongoJobQueue implements IJobQueueBackend {
     visibilityTimeoutMs = 300000,
     maxPerSweep = DEFAULT_REAPER_BATCH_SIZE,
   ): Promise<number> {
+    await this.clock.measured()
     const cutoff = new Date(this.clock.nowMs() - visibilityTimeoutMs)
     const cursor = this.collection
       .find({

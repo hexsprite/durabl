@@ -216,6 +216,9 @@ export interface IJobQueueBackend {
 
   /**
    * Graceful shutdown. Wait for active jobs to complete.
+   *
+   * `JobQueue.shutdown()` calls this after its own drain and waits at most one
+   * second for it, so release resources here and do not start long work.
    * @param timeoutMs Maximum time to wait
    */
   shutdown(timeoutMs?: number): Promise<void>

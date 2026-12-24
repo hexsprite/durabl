@@ -132,9 +132,10 @@ If host clocks may differ by more than about 2/3 of `visibilityTimeoutMs`, opt i
 new MongoJobQueue({ db, clock: 'server' })
 ```
 
-With `clock: 'server'`, each host measures its offset from the Mongo server with a `hello` command in `startup()` or before its first claim, and again every five minutes.
+With `clock: 'server'`, call `startup()` on every host, including hosts that only enqueue or only run the reaper. It measures the host's offset from the Mongo server with a `hello` command, and again every five minutes.
+An enqueue, claim, retry or reaper sweep that comes before `startup()` measures the offset first, but only `startup()` keeps it fresh.
 So a worker whose clock runs behind the reaper's does not look stale while it heartbeats, and a delayed job runs on time whichever host enqueued it.
-If a measurement fails, the queue logs a warning and keeps the last offset. Before the first measurement, the offset is zero.
+If a measurement fails, the queue logs a warning and keeps the last offset. If no measurement has succeeded yet, the offset is zero.
 The local lease deadline that aborts `ctx.signal` uses only the worker's own clock, so clock skew does not move it either.
 
 Two warnings for `clock: 'server'`:
@@ -548,7 +549,7 @@ If the platform sends `SIGKILL` after 30 seconds, use a timeout of less than 28 
 
 A repeated signal during the drain is logged, and the drain finishes. Durabl then removes its listeners and sends that signal to the process again.
 So a framework that re-raises the signal to exit, such as NestJS with `enableShutdownHooks()`, still exits, but only after the drain.
-Code that awaits `queue.draining` runs before the signal is sent.
+Code that awaits `queue.draining` starts before the signal is sent, but the signal can end the process before asynchronous work there finishes. If you close clients there, keep your own listener for that signal until you are done.
 `installSignalHandlers` does not call `process.exit()`.
 Await `queue.draining`, or call `shutdown()` from the host lifecycle.
 The returned uninstall function removes only the listeners that Durabl added.
@@ -676,7 +677,7 @@ Several reapers are safe because sweeps are idempotent, but they add redundant w
 The queue sizes managed heartbeats from this value and passes it to `startReaper()`.
 Do not schedule `backend.recoverStuckJobs(...)` with another value.
 
-**Enqueue everywhere, process where intended.** Construct the backend on every instance that enqueues jobs.
+**Enqueue everywhere, process where intended.** Construct the backend and call `startup()` on every instance that enqueues jobs.
 Call `process()` only on worker instances.
 
 **Return or throw from handlers.** A successful return completes the job.
