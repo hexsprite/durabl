@@ -12,6 +12,9 @@ called out under **BREAKING** below.
 
 ### Fixed
 
+- An orchestration that loses its lease is never recorded as `completed`. Before, a job marked failed while a step was in flight could end as `completed`, with its later steps never run and its `failReason` erased. This affected every release since 0.3.0. The run now ends with a `lease-lost` event, also when the body returns normally after `octx.heartbeat()` reports `'lease-lost'` or collects step errors with `Promise.allSettled`.
+- When a step append finds that the lease is lost, `octx.signal` aborts and parallel branches stop at their next step.
+- An orchestration step that throws a `LeaseLostError` from another job fails and retries as usual.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.
 - Mongo workers pick up due jobs even when many higher-priority followers are waiting on active runs.

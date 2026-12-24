@@ -267,16 +267,20 @@ per-claim nonce makes the fence explicit and robust by construction.
 - If a record with the same `seq` but a different `name` exists, throw
   `NondeterminismError`.
 - If the job is no longer `active` or the `claimToken` no longer matches, return
-  `'lease-lost'`. The Orchestrator throws a normal retryable error and does not
-  call `completeClaimed()`, so stale workers cannot finish a recovered job.
+  `'lease-lost'`. The run stops with no terminal write: the wrapper hands the
+  job off to `JobQueue`, which reports `lease-lost` and neither completes nor
+  fails it. A stale worker cannot finish a job that was recovered or failed.
 
-Final completion uses the same fence. The wrapper calls
-`completeClaimed(job.id, job.claimToken)` rather than bare
-`ctx.complete()`. If that returns `'lease-lost'`, the wrapper throws a normal
-retryable error. This prevents a stale worker from completing a job the reaper
-already returned to `pending` and another attempt may be running. On resume the
-journaled steps all skip, so a re-run after a lost final complete re-executes only
-the completion write, not the work.
+A lost lease also aborts `octx.signal`, and the wrapper checks that signal after
+the body settles. So the handoff does not depend on the body rethrowing: a body
+that returns normally after a lost lease is still not a success.
+
+Final completion uses the same fence. When the wrapper returns, `JobQueue` calls
+`complete(job.id, job.claimToken)`. If that returns `'lease-lost'`, the run stops.
+This prevents a stale worker from completing a job the reaper already returned to
+`pending` and another attempt may be running. On resume the journaled steps all
+skip, so a re-run after a lost final complete re-executes only the completion
+write, not the work.
 
 ### 3.7 Future operator introspection + manual resume (R9, D4)
 

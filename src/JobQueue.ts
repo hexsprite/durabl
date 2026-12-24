@@ -8,6 +8,7 @@ import {
   type LocalClaimStamp,
 } from './backends/IJobQueueBackend'
 import {
+  LeaseHandoff,
   LeaseLostError,
   OrchestrationUnsupportedError,
 } from './journal/errors'
@@ -1080,6 +1081,11 @@ export class JobQueue {
       try {
         await handler(this.jobView(handle), context)
       } catch (handlerError) {
+        if (handlerError instanceof LeaseHandoff) {
+          // An aborted run already reported its loss, or is shutting down.
+          if (!run.controller.signal.aborted) this.loseLease(run, 'journal')
+          return { status: 'stopped' }
+        }
         // The heartbeat keeps running: a retried failure write must not let
         // the lease lapse. The finally block below stops it.
         if (run.controller.signal.aborted) throw handlerError

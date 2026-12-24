@@ -117,6 +117,17 @@ export function buildContext<T>(
   )
   let nextSeq = 0
 
+  /**
+   * Record a lost lease on the run, not only in the thrown error. The abort
+   * stops sibling branches, and the wrapper reads it even when the body
+   * swallows the error or returns normally.
+   */
+  const loseLease = (): LeaseLostError => {
+    const lost = new LeaseLostError()
+    if (!runController.signal.aborted) runController.abort(lost)
+    return lost
+  }
+
   // --- Bootstrap record (§4.1/D1) -----------------------------------------
   // Journaled once on the run's first now()/uuid() use; read back on resume so
   // now() is frozen at the FIRST attempt's start and uuid(label) derives from
@@ -148,7 +159,7 @@ export function buildContext<T>(
     bootstrapAppend = journal
       .appendStep(job.id, claimToken, record)
       .then((outcome) => {
-        if (outcome.status === 'lease-lost') throw new LeaseLostError()
+        if (outcome.status === 'lease-lost') throw loseLease()
         // 'already-recorded' can only be a driver-retry of OUR write (same
         // token, same run) — the stored values are the ones we minted.
       })
@@ -212,7 +223,7 @@ export function buildContext<T>(
     // user step that could depend on it (see `bootstrapAppend` above).
     if (bootstrapAppend) await bootstrapAppend
     const outcome = await journal.appendStep(job.id, claimToken, record)
-    if (outcome.status === 'lease-lost') throw new LeaseLostError()
+    if (outcome.status === 'lease-lost') throw loseLease()
     if (outcome.status === 'already-recorded') {
       // Driver-retry ambiguity after a successful write: return the stored
       // value (carried on the result — no journal re-read) rather than
@@ -233,10 +244,7 @@ export function buildContext<T>(
     log: (message: string) => log(message),
     heartbeat: async () => {
       const res = await journal.heartbeatClaimed(job.id, claimToken)
-      if (res === 'lease-lost' && !runController.signal.aborted) {
-        // Surface it: abort the run so the next step boundary stops the body.
-        runController.abort(new LeaseLostError())
-      }
+      if (res === 'lease-lost') loseLease()
       return res
     },
     signal: runController.signal,
