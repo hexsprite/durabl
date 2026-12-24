@@ -343,6 +343,23 @@ describe('claim backoff (du-yok)', () => {
   })
 })
 
+describe('an untyped backend', () => {
+  // Symptom: `claimNext: vi.fn()` resolves undefined, which counted as a job.
+  // The loop then ran on microtasks alone and froze the process. The claim
+  // count is capped here so that a regression fails instead of hanging.
+  it('reads an undefined claim as an empty queue', async () => {
+    const backend = new PushBackend()
+    let claims = 0
+    backend.claimNext = async () =>
+      (++claims < 50 ? undefined : null) as unknown as null
+    queue = new JobQueue(backend, silentLogger)
+    queue.process('t', async () => {})
+    await settle()
+
+    expect(claims).toBe(1)
+  })
+})
+
 describe('the reconnect catch-up (du-jjk)', () => {
   // Symptom: after a reconnect a processor with concurrency 5 and 10 waiting
   // jobs ran one job at a time until the next poll.
