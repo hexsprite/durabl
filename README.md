@@ -546,7 +546,9 @@ Release writes have a separate one-second bound, so a broken backend cannot bloc
 The timeout must fit inside the platform kill deadline.
 If the platform sends `SIGKILL` after 30 seconds, use a timeout of less than 30 seconds.
 
-A repeated signal during the drain is logged, and the drain finishes. After the drain, the signal has its default effect again.
+A repeated signal during the drain is logged, and the drain finishes. Durabl then removes its listeners and sends that signal to the process again.
+So a framework that re-raises the signal to exit, such as NestJS with `enableShutdownHooks()`, still exits, but only after the drain.
+Code that awaits `queue.draining` runs before the signal is sent.
 `installSignalHandlers` does not call `process.exit()`.
 Await `queue.draining`, or call `shutdown()` from the host lifecycle.
 The returned uninstall function removes only the listeners that Durabl added.

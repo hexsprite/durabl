@@ -191,6 +191,8 @@ export class JobQueue {
   private reaperSweep: Promise<number | null> | null = null
   /** In-flight drain started by {@link installSignalHandlers}, if any. */
   private signalDrain: Promise<void> | null = null
+  /** The last signal that arrived during the drain; sent again after it. */
+  private deferredSignal: NodeJS.Signals | null = null
   /** Claims currently owned by queue-managed handler execution. */
   private managedRuns: Set<ManagedRun> = new Set()
   /** Backend claims whose reply has not been handled yet. */
@@ -737,8 +739,10 @@ export class JobQueue {
    * Await the returned drain instead, then exit when you are ready.
    *
    * Until the drain ends, a repeated signal is logged and does not kill the
-   * process. After it ends the listeners are removed, so the next signal has
-   * its default effect again.
+   * process. After it ends the listeners are removed, and a signal that arrived
+   * meanwhile is sent to the process again. A framework that re-raises the
+   * signal to exit (NestJS `enableShutdownHooks`) therefore still exits, after
+   * the drain. Code that awaits {@link draining} runs before the signal is sent.
    *
    * @param opts.signals which signals to handle. Default: SIGTERM, SIGINT.
    * @param opts.timeoutMs drain budget, passed to {@link shutdown}. Must fit
@@ -760,15 +764,26 @@ export class JobQueue {
       }
     }
 
+    const afterDrain = (): void => {
+      uninstall()
+      const signal = this.deferredSignal
+      this.deferredSignal = null
+      if (!signal) return
+      // A host that awaits the drain may want to exit in its own way.
+      setImmediate(() => process.kill(process.pid, signal))
+    }
+
     const onSignal = (signal: NodeJS.Signals) => () => {
       if (this.signalDrain) {
         // Dying here would cut handlers off mid-write. The drain has a
-        // deadline, so report the signal and let it finish.
+        // deadline, so hold the signal back until it ends. Do not drop it: the
+        // host may have sent it to end the process.
+        this.deferredSignal = signal
         this.log.warn(
           { signal },
           'second shutdown signal received; drain already in progress',
         )
-        void this.signalDrain.then(uninstall)
+        void this.signalDrain.then(afterDrain)
         return
       }
       this.log.info({ signal, timeoutMs }, 'signal received; draining queue')
@@ -778,7 +793,7 @@ export class JobQueue {
         this.log.error({ err, signal }, 'error draining queue on signal')
       })
       // A host that lingers after the drain must stay killable.
-      void this.signalDrain.then(uninstall)
+      void this.signalDrain.then(afterDrain)
     }
 
     for (const signal of signals) {

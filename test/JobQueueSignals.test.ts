@@ -112,13 +112,22 @@ describe('JobQueue.installSignalHandlers', () => {
       queue.installSignalHandlers({ signals: [SIG], timeoutMs: 50 }),
     )
 
-    process.emit(SIG)
-    const first = queue.draining
-    process.emit(SIG)
-    expect(queue.draining).toBe(first)
+    // The second signal is sent again after the drain, which would end this
+    // test worker.
+    const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
+    try {
+      process.emit(SIG)
+      const first = queue.draining
+      process.emit(SIG)
+      expect(queue.draining).toBe(first)
 
-    await queue.draining
-    expect(backend.shutdown).toHaveBeenCalledTimes(1)
+      await queue.draining
+      await new Promise((r) => setTimeout(r, 10))
+      expect(backend.shutdown).toHaveBeenCalledTimes(1)
+      expect(kill.mock.calls).toEqual([[process.pid, SIG]])
+    } finally {
+      kill.mockRestore()
+    }
   })
 
   it('leaves a host application listener intact on uninstall', () => {
@@ -203,43 +212,72 @@ describe('JobQueue.installSignalHandlers', () => {
     expect(backend.complete).toHaveBeenCalled()
   })
 
-  // Symptom (du-d7k): process.once put Node's default action back after the
-  // first SIGTERM, so a second one killed the process mid-handler with 143.
-  // Only real signals show this: process.emit never runs the default action.
-  it('finishes the drain when a second real SIGTERM arrives', async () => {
+  /** Run the drain fixture in a child process, where signals are real. */
+  function spawnHost(...modes: string[]) {
     const child = spawn(
       process.execPath,
       [
         '--import',
         'jiti/register',
         fileURLToPath(new URL('./fixtures/signalDrain.ts', import.meta.url)),
+        ...modes,
       ],
       { stdio: ['pipe', 'pipe', 'inherit'] },
     )
-    let output = ''
+    const host = { child, output: '' }
     child.stdout.on('data', (chunk: Buffer) => {
-      output += chunk.toString()
+      host.output += chunk.toString()
     })
-    const exited = new Promise<{ code: number | null; signal: string | null }>(
-      (resolve) => {
-        child.once('exit', (code, signal) => resolve({ code, signal }))
-      },
-    )
     const gone = () => child.exitCode !== null || child.signalCode !== null
-    try {
-      await waitUntil(() => output.includes('job started') || gone(), 20_000)
-      child.kill('SIGTERM')
-      await waitUntil(() => output.includes('draining queue') || gone())
-      child.kill('SIGTERM')
-      await waitUntil(() => output.includes('second shutdown signal') || gone())
-      child.stdin.end()
+    return Object.assign(host, {
+      gone,
+      saw: (text: string) =>
+        waitUntil(() => host.output.includes(text) || gone(), 20_000),
+      ending: () => ({ code: child.exitCode, signal: child.signalCode }),
+    })
+  }
 
-      expect(await exited).toEqual({ code: 0, signal: null })
-      expect(output).toContain('second shutdown signal received')
-      expect(output).toContain('job finished')
-      expect(output).toContain('drained')
+  // Symptom (du-d7k): process.once put Node's default action back after the
+  // first SIGTERM, so a second one killed the process mid-handler with 143.
+  // Only real signals show this: process.emit never runs the default action.
+  it('finishes the drain when a second real SIGTERM arrives', async () => {
+    const host = spawnHost('await')
+    try {
+      await host.saw('ready')
+      host.child.kill('SIGTERM')
+      await host.saw('draining queue')
+      host.child.kill('SIGTERM')
+      await host.saw('second shutdown signal')
+      host.child.stdin.end()
+      await waitUntil(host.gone)
+
+      expect(host.ending()).toEqual({ code: 0, signal: null })
+      expect(host.output).toContain('second shutdown signal received')
+      expect(host.output).toContain('job finished')
+      expect(host.output).toContain('drained')
     } finally {
-      child.kill('SIGKILL')
+      host.child.kill('SIGKILL')
+    }
+  })
+
+  // Symptom: NestJS re-raises SIGTERM after its own cleanup to end the process.
+  // The drain swallowed that signal, so the worker lived until SIGKILL.
+  it.each([
+    ['a busy worker', []],
+    ['an idle worker', ['idle']],
+  ])('lets a host end %s by re-raising the signal', async (_label, modes) => {
+    const host = spawnHost('reraise', ...modes)
+    try {
+      await host.saw('ready')
+      host.child.kill('SIGTERM')
+      await host.saw('second shutdown signal')
+      host.child.stdin.end()
+      await waitUntil(host.gone, 5000).catch(() => undefined)
+
+      expect(host.ending()).toEqual({ code: null, signal: 'SIGTERM' })
+      expect(host.output.includes('job finished')).toBe(modes.length === 0)
+    } finally {
+      host.child.kill('SIGKILL')
     }
   })
 
