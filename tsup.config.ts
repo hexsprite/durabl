@@ -10,6 +10,9 @@ export default defineConfig({
   // this, each CJS entry gets its own copy of the error classes and
   // `instanceof` fails across `durabl` and `durabl/testing`.
   splitting: true,
+  // The CommonJS split rewrites class declarations, which renames JobQueue to
+  // `_class` and so on in stack traces and logs.
+  keepNames: true,
   clean: true,
   sourcemap: true,
   target: 'node22',

@@ -16,7 +16,7 @@ called out under **BREAKING** below.
 - When a step append finds that the lease is lost, `octx.signal` aborts and parallel branches stop at their next step.
 - An orchestration step that throws a `LeaseLostError` from another job fails and retries as usual.
 - In CommonJS, errors thrown by `durabl/testing` are now `instanceof` the error classes that `durabl` exports.
-- `import durabl from 'durabl/eslint'` has the correct type under `nodenext` module resolution. Each entry point now ships separate types for `import` and `require`.
+- `import durabl from 'durabl/eslint'` has the correct type under `nodenext` module resolution. Each entry point now ships separate types for `import` and `require`. If your TypeScript project passes durabl objects between ESM and CommonJS files, import durabl from one format, or it no longer compiles.
 - The quickstart example runs again: it no longer calls the removed `ctx.complete()`, and it exits non-zero if its jobs do not complete.
 - If an orchestrator step callback throws before it returns a promise, its step signal no longer receives a late timeout abort, and the step stops listening for run aborts.
 - Manual retries in `DummyBackend` and `ImmediateBackend` follow Mongo's dedupe rules and block duplicate enqueues while the retried job holds the slot.

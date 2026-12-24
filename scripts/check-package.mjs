@@ -66,6 +66,24 @@ const LOAD_BODY = `
   assert.equal(typeof testing.testOrchestration, 'function')
   assert.ok(eslintPlugin.rules['no-nondeterministic-control-path'])
 
+  // A bundler can rename classes, which spoils stack traces and logs.
+  const classes = [durabl, testing].flatMap((entry) =>
+    Object.entries(entry).filter(
+      ([, value]) => typeof value === 'function' && /^class\\b/.test(String(value)),
+    ),
+  )
+  for (const known of ['JobQueue', 'MongoJobQueue', 'StepTimeout', 'TestOrchestration']) {
+    assert.ok(
+      classes.some(([exported]) => exported === known),
+      known + ' is not among the exported classes, so its name goes unchecked',
+    )
+  }
+  assert.deepEqual(
+    classes.filter(([exported, value]) => value.name !== exported)
+      .map(([exported, value]) => exported + ' is named ' + value.name),
+    [],
+  )
+
   const thrown = async (attempt) => {
     try {
       await attempt()
@@ -165,8 +183,11 @@ const RESOLUTIONS = {
 const work = await mkdtemp(join(tmpdir(), 'durabl-pack-'))
 let replset
 try {
-  const [packed] = JSON.parse(
-    await run('npm', ['pack', '--json', '--pack-destination', work], { cwd: root }),
+  // npm 11 prints an array, npm 12 an object keyed by package name.
+  const [packed] = Object.values(
+    JSON.parse(
+      await run('npm', ['pack', '--json', '--pack-destination', work], { cwd: root }),
+    ),
   )
   await writeFile(join(work, 'package.json'), '{ "private": true }\n')
   const peers = ['mongodb', 'eslint', '@typescript-eslint/utils', 'typescript', '@types/node']
@@ -205,7 +226,7 @@ try {
     ['CommonJS', 'load.cjs', LOAD_CJS],
   ]) {
     await writeFile(join(work, file), source)
-    await check(`${format}: entries load and errors are instanceof durabl classes`, () =>
+    await check(`${format}: entries load and class names and instanceof hold`, () =>
       run(process.execPath, [file], { cwd: work }),
     )
   }
@@ -227,8 +248,9 @@ try {
             target: 'es2022',
             strict: true,
             noEmit: true,
-            // Dependencies ship their own type errors; ours still surface here.
-            skipLibCheck: true,
+            // On, it would also skip durabl's declarations, and a broken one
+            // would silently become `any`.
+            skipLibCheck: false,
             types: ['node'],
           },
           files: [file],
