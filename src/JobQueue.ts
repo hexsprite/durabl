@@ -726,6 +726,10 @@ export class JobQueue {
    * framework with its own shutdown sequence (Meteor, Next, Nest all have one).
    * Await the returned drain instead, then exit when you are ready.
    *
+   * Until the drain ends, a repeated signal is logged and does not kill the
+   * process. After it ends the listeners are removed, so the next signal has
+   * its default effect again.
+   *
    * @param opts.signals which signals to handle. Default: SIGTERM, SIGINT.
    * @param opts.timeoutMs drain budget, passed to {@link shutdown}. Must fit
    *   inside your platform's kill deadline, or the platform wins.
@@ -740,14 +744,21 @@ export class JobQueue {
     const timeoutMs = opts.timeoutMs
     const registered: Array<[NodeJS.Signals, () => void]> = []
 
+    const uninstall = (): void => {
+      for (const [signal, handler] of registered) {
+        process.removeListener(signal, handler)
+      }
+    }
+
     const onSignal = (signal: NodeJS.Signals) => () => {
       if (this.signalDrain) {
-        // A second signal is an operator saying "stop waiting". Honour it by
-        // reporting rather than silently starting a parallel drain.
+        // Dying here would cut handlers off mid-write. The drain has a
+        // deadline, so report the signal and let it finish.
         this.log.warn(
           { signal },
           'second shutdown signal received; drain already in progress',
         )
+        void this.signalDrain.then(uninstall)
         return
       }
       this.log.info({ signal, timeoutMs }, 'signal received; draining queue')
@@ -756,19 +767,19 @@ export class JobQueue {
         // the process down harder than the signal already would.
         this.log.error({ err, signal }, 'error draining queue on signal')
       })
+      // A host that lingers after the drain must stay killable.
+      void this.signalDrain.then(uninstall)
     }
 
     for (const signal of signals) {
       const handler = onSignal(signal)
-      process.once(signal, handler)
+      // Not `once`: that would restore the default action, which is to die,
+      // for the second signal.
+      process.on(signal, handler)
       registered.push([signal, handler])
     }
 
-    return () => {
-      for (const [signal, handler] of registered) {
-        process.removeListener(signal, handler)
-      }
-    }
+    return uninstall
   }
 
   /**
