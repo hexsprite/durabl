@@ -188,9 +188,13 @@ export class Orchestrator {
       } catch (err) {
         // Check this run's own lease too: a step can leak a LeaseLostError from
         // another job, and that is an ordinary failure here.
+        // `ctx.signal` covers a run that JobQueue already ended. Shutdown
+        // releases the job, so a late append finds the lease gone, but the
+        // abort reason stays the shutdown.
         if (
           err instanceof LeaseLostError &&
-          runController.signal.reason instanceof LeaseLostError
+          (runController.signal.reason instanceof LeaseLostError ||
+            ctx.signal.aborted)
         ) {
           this.log.warn(
             { jobId: job.id },
